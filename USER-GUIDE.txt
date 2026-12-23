@@ -1,0 +1,87 @@
+Aim Lens 2.0
+============
+
+Two files that go in the same folder:
+
+  AimLens.exe        the recorder (0.8 MB). Lives in the tray, listens to the
+                     mouse only while the game is in front. About 2-4 MB of RAM
+                     and next to no CPU. Keep it running.
+  AimLensStudio.exe  the window (6 MB): sessions, comparisons, trends, aim tests,
+                     mouse checks, settings and the log. Open it when you want to
+                     look at your aim, close it while you play.
+
+Upgrading from 1.0 or 1.1
+-------------------------
+1. Right-click the old Aim Lens icon in the tray (bottom right, next to the clock;
+   you may need the small arrow) and choose Quit.
+2. Put both new files in your Aim Lens folder (Documents\claude\aimlens), replacing
+   the old AimLens.exe. Your sessions, reports and settings stay.
+3. Double-click AimLensStudio.exe. It starts the recorder for you.
+4. Go to Settings and set Mouse DPI 1600, Sensitivity 3.10, ADS multiplier 0.55,
+   Field of view as in the game.
+5. Your two sessions from Dec 22 were recorded with sensitivity 5.00. On the
+   Sessions page, click "Use my settings for all" to analyse them again with
+   3.10 and 0.55 (only do this if they were all played with those settings).
+   Or fix one session with its Edit button.
+6. Click Check mouse once and move the mouse in big, fast circles for about
+   4 seconds.
+
+Windows may say "Windows protected your PC" the first time for each file: click
+"More info", then "Run anyway". The files aren't signed.
+
+The window, page by page
+------------------------
+Overview    the newest session (or any other): the short answer, the numbers that
+            matter, charts, and a "Try a different sensitivity" slider that shows
+            what a change would do to crosshair wobble and arm travel.
+Sessions    every recording. Tick sessions to compare them, rename them, add a note
+            ("new mouse pad"), fix their settings, or delete them.
+Compare     up to 6 sessions overlaid: where flicks first stop, time to settle,
+            what the crosshair was doing when you fired, the session over time,
+            and a side-by-side table with the better value in green.
+Trends      every session in order, with sensitivity changes marked.
+Aim tests   real hits and misses at your sensitivity, 15% lower and 15% higher.
+Mouse       the real report rate of your mouse (Check mouse) and past checks.
+Settings    sliders for DPI, sensitivity, ADS multiplier and FOV, the game window
+            title, auto-record, and "Start Aim Lens with Windows".
+Log         what the recorder and the window did, with a filter.
+
+Everyday use
+------------
+- Keep the recorder in the tray (or turn on "Start Aim Lens with Windows").
+- Just play. Recording starts when the game window is in front and stops 90 seconds
+  after you leave the game. A Windows notification says when the session is ready;
+  click it, or the tray icon, to open the window.
+- Play 15 minutes or more per session. Change one thing at a time and give a new
+  sensitivity three or four sessions.
+
+Anti-cheat
+----------
+The recorder reads mouse movement and clicks through Windows Raw Input (the
+standard input any program can use) and checks the title of the window in front.
+It never opens or reads the game, injects nothing, draws nothing over the game,
+installs no hooks or drivers, sends no input and needs no administrator rights.
+The window reads only Aim Lens's own files. Only Activision can say for certain
+what its anti-cheat accepts. Don't run the Aim test or Check mouse while the game
+is open.
+
+What it can't do
+----------------
+- It can't see hits in the game; "misses" in sessions are estimates from how the
+  mouse moved around each click. The Aim test gives real hit counts.
+- While aiming down sights it uses your ADS multiplier, but not the extra effect
+  of scope zoom.
+- While a game is in front, Windows hands background programs the mouse in bundles
+  of about 125 a second. No movement is lost, but use Check mouse to see your
+  mouse's real rate.
+
+Files next to the .exe files
+----------------------------
+aimlens.ini                 settings
+aimlens.log                 the log
+sessions\*.aimrec           recordings; *.json next to them = saved results, names, notes
+reports\*.html              printable reports (the Full report button)
+mousecheck.txt, mousecheck_history.csv, aimtest_history.csv, status.json
+
+Source code: aim-lens-2.0-source.zip. Build with Rust: cargo build --release
+(Windows target: x86_64-pc-windows-gnu or msvc).

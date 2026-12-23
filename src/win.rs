@@ -1,0 +1,1170 @@
+//! The tray recorder: listens to the mouse through Raw Input while the game
+//! is in front, runs the aim test and the mouse check, and writes what it
+//! sees for Aim Lens Studio (the window) to show.
+//!
+//! Anti-cheat notes, by design:
+//! - mouse data comes only from RegisterRawInputDevices/GetRawInputData, the
+//!   standard Windows input API that any program may use;
+//! - the game is recognised by the title of the window in front
+//!   (GetForegroundWindow + GetWindowTextW). No process handle is opened;
+//! - nothing is injected, no game memory is read, nothing is drawn over the
+//!   game, no input is sent, no hooks are installed.
+
+#![allow(non_snake_case)]
+
+use crate::analysis::{self, Settings};
+use crate::rec::{self, Ev};
+use crate::report;
+use crate::store::{self, Config, Status};
+use crate::synth::Rng;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE, VK_SPACE};
+use windows_sys::Win32::UI::Input::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const RI_LEFT_DOWN: u16 = 0x0001;
+const RI_LEFT_UP: u16 = 0x0002;
+const RI_RIGHT_DOWN: u16 = 0x0004;
+const RI_RIGHT_UP: u16 = 0x0008;
+const MOUSE_ABSOLUTE: u16 = 0x0001;
+const RIDEV_INPUTSINK_: u32 = 0x0000_0100;
+const RIDEV_REMOVE_: u32 = 0x0000_0001;
+const RID_INPUT_: u32 = 0x1000_0003;
+const RIDI_DEVICENAME_: u32 = 0x2000_0007;
+const NIN_BALLOONUSERCLICK_: u32 = WM_USER + 5;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const ID_TIMER: usize = 1;
+/// Commands, from the tray menu or from Studio (WM_COMMAND).
+pub const CMD_TOGGLE_REC: usize = 101;
+pub const CMD_AIMTEST: usize = 102;
+pub const CMD_OPEN_STUDIO: usize = 103;
+pub const CMD_CHECK: usize = 107;
+pub const CMD_QUIT: usize = 202;
+pub const CMD_START_REC: usize = 110;
+pub const CMD_STOP_REC: usize = 111;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn qpc() -> i64 {
+    let mut v = 0i64;
+    unsafe { QueryPerformanceCounter(&mut v) };
+    v
+}
+
+fn now_label(file: bool) -> String {
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    if file {
+        format!("{:04}-{:02}-{:02}_{:02}-{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
+    } else {
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
+    }
+}
+
+fn open_path(p: &Path) {
+    let w = wide(&p.to_string_lossy());
+    let op = wide("open");
+    unsafe { ShellExecuteW(null_mut(), op.as_ptr(), w.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+}
+
+fn message(hwnd: HWND, text: &str) {
+    let t = wide(text);
+    let c = wide("Aim Lens");
+    unsafe { MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+}
+
+fn register_mouse(target: HWND, sink: bool) -> bool {
+    let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: if sink { RIDEV_INPUTSINK_ } else { 0 }, hwndTarget: target };
+    unsafe { RegisterRawInputDevices(&d, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
+fn unregister_mouse() {
+    let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_REMOVE_, hwndTarget: null_mut() };
+    unsafe { RegisterRawInputDevices(&d, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
+}
+
+struct Raw {
+    dev: HANDLE,
+    dx: i32,
+    dy: i32,
+    buttons: u16,
+    absolute: bool,
+}
+
+fn read_raw(lparam: LPARAM) -> Option<Raw> {
+    unsafe {
+        let mut buf = [0u64; 16]; // 128 bytes, aligned, larger than RAWINPUT for a mouse
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let got = GetRawInputData(lparam as HRAWINPUT, RID_INPUT_, buf.as_mut_ptr() as *mut c_void, &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32);
+        if got == u32::MAX || got == 0 {
+            return None;
+        }
+        let ri = &*(buf.as_ptr() as *const RAWINPUT);
+        if ri.header.dwType != 0 {
+            return None; // not a mouse
+        }
+        let m = &ri.data.mouse;
+        Some(Raw {
+            dev: ri.header.hDevice,
+            dx: m.lLastX,
+            dy: m.lLastY,
+            buttons: m.Anonymous.Anonymous.usButtonFlags,
+            absolute: (m.usFlags as u16) & MOUSE_ABSOLUTE != 0,
+        })
+    }
+}
+
+fn device_label(h: HANDLE) -> String {
+    unsafe {
+        let mut n = 0u32;
+        GetRawInputDeviceInfoW(h, RIDI_DEVICENAME_, null_mut(), &mut n);
+        if n == 0 || n > 1024 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; n as usize + 1];
+        GetRawInputDeviceInfoW(h, RIDI_DEVICENAME_, buf.as_mut_ptr() as *mut c_void, &mut n);
+        let s = String::from_utf16_lossy(&buf).to_uppercase();
+        let vid = s.find("VID_").map(|i| s[i + 4..].chars().take(4).collect::<String>());
+        let pid = s.find("PID_").map(|i| s[i + 4..].chars().take(4).collect::<String>());
+        match (vid, pid) {
+            (Some(v), Some(p)) => format!("USB device {}:{}", v, p),
+            _ => "mouse".to_string(),
+        }
+    }
+}
+
+fn fmt(v: f64) -> String {
+    let s = format!("{:.3}", v);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+// ---------------------------------------------------------------- state
+
+struct Session {
+    writer: rec::Writer,
+    path: PathBuf,
+    start_qpc: i64,
+    auto: bool,
+    last_game_tick: u64,
+    clicks: u64,
+    moves_since_tick: u64,
+    rate: u64,
+    started_tick: u64,
+}
+
+struct App {
+    hwnd: HWND,
+    hinst: HINSTANCE,
+    icon: HICON,
+    scale: f64,
+    base: PathBuf,
+    cfg: Config,
+    session: Option<Session>,
+    devices: Vec<HANDLE>,
+    device_names: Vec<String>,
+    qpc_freq: i64,
+    cur_flags: u8,
+    tick: u64,
+    last_status: String,
+    test: Option<Box<AimTest>>,
+    check: Option<Box<MouseCheck>>,
+}
+
+static mut APP: *mut App = null_mut();
+fn app() -> &'static mut App {
+    unsafe { &mut *APP }
+}
+
+fn s(v: f64) -> i32 {
+    (v * app().scale).round() as i32
+}
+
+fn make_font(size_pt: f64, bold: bool, scale: f64) -> HFONT {
+    let face = wide("Segoe UI");
+    unsafe {
+        CreateFontW(
+            -((size_pt * 96.0 / 72.0 * scale).round() as i32), 0, 0, 0,
+            if bold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5 /*CLEARTYPE*/, 0, face.as_ptr(),
+        )
+    }
+}
+
+fn log(msg: &str) {
+    store::log(&app().base, "recorder", msg);
+}
+
+/// Opens Aim Lens Studio, the window. It sits next to this .exe.
+fn open_studio() {
+    let a = app();
+    let exe = a.base.join("AimLensStudio.exe");
+    if exe.exists() {
+        open_path(&exe);
+    } else {
+        message(a.hwnd, "AimLensStudio.exe was not found next to AimLens.exe. Put both files in the same folder.");
+    }
+}
+
+fn start_session(auto: bool) {
+    let a = app();
+    if a.session.is_some() || a.test.is_some() || a.check.is_some() {
+        return;
+    }
+    a.cfg = Config::load(&a.base);
+    let dir = store::sessions_dir(&a.base);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("aim-{}.aimrec", now_label(true)));
+    let mut hdr = BTreeMap::new();
+    hdr.insert("app".to_string(), format!("Aim Lens {}", env!("CARGO_PKG_VERSION")));
+    hdr.insert("started".to_string(), now_label(false));
+    hdr.insert("dpi".to_string(), fmt(a.cfg.dpi));
+    hdr.insert("sens".to_string(), fmt(a.cfg.sens));
+    hdr.insert("ads".to_string(), fmt(a.cfg.ads));
+    hdr.insert("fov".to_string(), fmt(a.cfg.fov));
+    hdr.insert("yaw".to_string(), analysis::COD_YAW.to_string());
+    hdr.insert("title".to_string(), a.cfg.title.clone());
+    hdr.insert("background".to_string(), "1".to_string());
+    let writer = match rec::Writer::create(&path, &hdr) {
+        Ok(w) => w,
+        Err(e) => {
+            log(&format!("could not create {}: {}", path.display(), e));
+            message(a.hwnd, &format!("Could not create {}: {}. Put Aim Lens in a folder you can write to, such as Documents\\AimLens.", path.display(), e));
+            return;
+        }
+    };
+    a.devices.clear();
+    a.device_names.clear();
+    if !register_mouse(a.hwnd, true) {
+        log("Windows refused to register for mouse input");
+        message(a.hwnd, "Windows did not allow listening to the mouse. Try starting Aim Lens again.");
+        return;
+    }
+    log(&format!(
+        "recording started ({}), DPI {}, sens {}, ADS {}",
+        if auto { "game came to the front" } else { "started by hand" },
+        fmt(a.cfg.dpi), fmt(a.cfg.sens), fmt(a.cfg.ads)
+    ));
+    a.session = Some(Session { writer, path, start_qpc: qpc(), auto, last_game_tick: a.tick, clicks: 0, moves_since_tick: 0, rate: 0, started_tick: a.tick });
+    write_status(true);
+}
+
+fn stop_session() {
+    let a = app();
+    let Some(sess) = a.session.take() else { return };
+    unregister_mouse();
+    let count = sess.writer.count;
+    let path = sess.path.clone();
+    let _ = sess.writer.finish();
+    let mins = (a.tick - sess.started_tick) as f64 / 240.0;
+    if count < 500 {
+        let _ = std::fs::remove_file(&path);
+        log(&format!("recording stopped after {:.1} min with too little movement; not kept", mins));
+        write_status(true);
+        return;
+    }
+    log(&format!("recording stopped after {:.1} min, {} mouse reports, {} shots", mins, count, sess.clicks));
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let entry = store::SessionEntry { stem, meta: store::load_meta(&path), size: 0, rec: path };
+    match store::analyse_session(&a.base, &entry) {
+        Ok(d) => {
+            log(&format!("analysed {}: {} flicks judged, {:.0}% past, {:.0}% short, wobble {:.2} mm", entry.stem, d.flicks_judged, d.over_pct, d.under_pct, d.shake_mm));
+            balloon("Aim Lens: your session is ready", "Click here, or the tray icon, to see it.");
+        }
+        Err(e) => log(&format!("analysis failed: {}", e)),
+    }
+    write_status(true);
+}
+
+fn write_status(force: bool) {
+    let a = app();
+    let game = a.cur_flags & rec::FOCUS != 0;
+    let mut st = Status { game_in_front: game, updated_unix: store::unix_now(), ..Default::default() };
+    if let Some(sess) = &a.session {
+        st.state = "recording".into();
+        st.secs = (a.tick - sess.started_tick) / 4;
+        st.reports_per_s = sess.rate;
+        st.shots = sess.clicks;
+        st.mb = sess.writer.count as f64 * 10.0 / 1e6;
+        st.device = a.device_names.first().cloned().unwrap_or_default();
+    } else if a.test.is_some() {
+        st.state = "aimtest".into();
+    } else if a.check.is_some() {
+        st.state = "check".into();
+    } else if a.cfg.auto {
+        st.state = "waiting".into();
+    } else {
+        st.state = "idle".into();
+    }
+    let key = format!("{}{}{}", st.state, st.game_in_front, st.secs);
+    if force || key != a.last_status || a.tick % 8 == 0 {
+        a.last_status = key;
+        store::write_status(&a.base, &st);
+    }
+}
+
+fn on_timer() {
+    let a = app();
+    a.tick += 1;
+    // settings changed in Studio take effect here
+    if a.tick % 8 == 0 && a.session.is_none() {
+        a.cfg = Config::load(&a.base);
+    }
+    // what is in front? (window title only, no access to the game process)
+    let fg = unsafe { GetForegroundWindow() };
+    let mut title = String::new();
+    if !fg.is_null() {
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetWindowTextW(fg, buf.as_mut_ptr(), 256) };
+        title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    }
+    let filter = a.cfg.title.trim().to_lowercase();
+    let is_game = !filter.is_empty() && title.to_lowercase().contains(&filter) && !title.starts_with("Aim Lens");
+    let mut ci: CURSORINFO = unsafe { std::mem::zeroed() };
+    ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+    let visible = unsafe { GetCursorInfo(&mut ci) } != 0 && (ci.flags & CURSOR_SHOWING) != 0;
+    a.cur_flags = (if is_game || filter.is_empty() { rec::FOCUS } else { 0 }) | (if visible { rec::CURSOR_VISIBLE } else { 0 });
+
+    if a.test.is_none() && a.check.is_none() {
+        if is_game {
+            if let Some(sess) = a.session.as_mut() {
+                sess.last_game_tick = a.tick;
+            } else if a.cfg.auto {
+                start_session(true);
+            }
+        } else if let Some(sess) = &a.session {
+            // auto sessions end 90 s after the game leaves the front
+            if sess.auto && a.tick - sess.last_game_tick > 360 {
+                stop_session();
+            }
+        }
+    }
+    if let Some(sess) = a.session.as_mut() {
+        if a.tick % 4 == 0 {
+            sess.rate = sess.moves_since_tick;
+            sess.moves_since_tick = 0;
+        }
+    }
+    write_status(false);
+}
+
+fn on_raw(lparam: LPARAM) {
+    let a = app();
+    let Some(r) = read_raw(lparam) else { return };
+    let Some(sess) = a.session.as_mut() else { return };
+    let idx = match a.devices.iter().position(|&d| d == r.dev) {
+        Some(i) => i,
+        None => {
+            if a.devices.len() < 250 {
+                a.devices.push(r.dev);
+                a.device_names.push(device_label(r.dev));
+            }
+            a.devices.len().saturating_sub(1)
+        }
+    };
+    let mut flags = a.cur_flags;
+    if r.buttons & RI_LEFT_DOWN != 0 {
+        flags |= rec::L_DOWN;
+        sess.clicks += 1;
+    }
+    if r.buttons & RI_LEFT_UP != 0 {
+        flags |= rec::L_UP;
+    }
+    if r.buttons & RI_RIGHT_DOWN != 0 {
+        flags |= rec::R_DOWN;
+    }
+    if r.buttons & RI_RIGHT_UP != 0 {
+        flags |= rec::R_UP;
+    }
+    let (dx, dy) = if r.absolute { (0, 0) } else { (r.dx.clamp(-32768, 32767) as i16, r.dy.clamp(-32768, 32767) as i16) };
+    if dx == 0 && dy == 0 && flags & 0x0F == 0 {
+        return;
+    }
+    if dx != 0 || dy != 0 {
+        sess.moves_since_tick += 1;
+    }
+    let t_us = ((qpc() - sess.start_qpc) as i128 * 1_000_000 / a.qpc_freq as i128) as u64;
+    let _ = sess.writer.push(&Ev { t_us, dx, dy, flags, dev: idx as u8 });
+}
+
+// ---------------------------------------------------------------- tray
+
+fn tray(add: bool) {
+    let a = app();
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = a.hwnd;
+    nid.uID = 1;
+    if add {
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = a.icon;
+        let tip = wide("Aim Lens");
+        let mut tb = [0u16; 128];
+        tb[..tip.len()].copy_from_slice(&tip);
+        nid.szTip = tb;
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+    } else {
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+    }
+}
+
+fn balloon(title: &str, text: &str) {
+    let a = app();
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = a.hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    let t = wide(title);
+    let b = wide(text);
+    let tl = t.len().min(63);
+    let bl = b.len().min(255);
+    let mut tb = [0u16; 64];
+    tb[..tl].copy_from_slice(&t[..tl]);
+    nid.szInfoTitle = tb;
+    let mut ib = [0u16; 256];
+    ib[..bl].copy_from_slice(&b[..bl]);
+    nid.szInfo = ib;
+    nid.dwInfoFlags = NIIF_INFO;
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+}
+
+fn menu(hwnd: HWND) {
+    let a = app();
+    unsafe {
+        let m = CreatePopupMenu();
+        let add = |id: usize, text: &str, enabled: bool| {
+            let w = wide(text);
+            AppendMenuW(m, MF_STRING | if enabled { 0 } else { MF_GRAYED }, id, w.as_ptr());
+        };
+        let busy = a.test.is_some() || a.check.is_some();
+        add(CMD_OPEN_STUDIO, "Open Aim Lens", true);
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        add(CMD_TOGGLE_REC, if a.session.is_some() { "Stop recording" } else { "Start recording" }, !busy);
+        add(CMD_CHECK, "Check mouse", a.session.is_none() && !busy);
+        add(CMD_AIMTEST, "Aim test", a.session.is_none() && !busy);
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        add(CMD_QUIT, "Quit Aim Lens", true);
+        SetMenuDefaultItem(m, CMD_OPEN_STUDIO as u32, 0);
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+        DestroyMenu(m);
+    }
+}
+
+fn quit() {
+    stop_session();
+    log("Aim Lens closed");
+    let a = app();
+    store::write_status(&a.base, &Status { state: "off".into(), updated_unix: store::unix_now(), ..Default::default() });
+    unsafe { DestroyWindow(a.hwnd) };
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if APP.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    match msg {
+        WM_INPUT => {
+            on_raw(lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_TIMER if wp == ID_TIMER => on_timer(),
+        WM_COMMAND => match wp & 0xFFFF {
+            CMD_TOGGLE_REC => {
+                if app().session.is_some() {
+                    stop_session();
+                } else {
+                    start_session(false);
+                }
+            }
+            CMD_START_REC => start_session(false),
+            CMD_STOP_REC => stop_session(),
+            CMD_AIMTEST => start_test(),
+            CMD_CHECK => start_check(),
+            CMD_OPEN_STUDIO => open_studio(),
+            CMD_QUIT => quit(),
+            _ => {}
+        },
+        WM_TRAY => {
+            let ev = (lp as u32) & 0xFFFF;
+            if ev == WM_LBUTTONUP || ev == NIN_BALLOONUSERCLICK_ {
+                open_studio();
+            } else if ev == WM_RBUTTONUP {
+                menu(hwnd);
+            }
+        }
+        WM_CLOSE => return 0, // the window is never shown; Quit is in the tray menu
+        WM_DESTROY => {
+            tray(false);
+            PostQuitMessage(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+pub fn run(base: PathBuf, open_window: bool) {
+    unsafe {
+        let mname = wide("AimLens.SingleInstance");
+        CreateMutexW(null(), 0, mname.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // already running in the tray: just open the window
+            if open_window {
+                let exe = base.join("AimLensStudio.exe");
+                let w = wide(&exe.to_string_lossy());
+                let op = wide("open");
+                ShellExecuteW(null_mut(), op.as_ptr(), w.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            }
+            return;
+        }
+        let hinst = GetModuleHandleW(null());
+        let mut icon = LoadIconW(hinst, 1 as *const u16);
+        if icon.is_null() {
+            icon = LoadIconW(null_mut(), IDI_APPLICATION);
+        }
+        let dpi = GetDpiForSystem();
+        let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+        let mut freq = 0i64;
+        QueryPerformanceFrequency(&mut freq);
+        let cfg = Config::load(&base);
+        let a = Box::new(App {
+            hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
+            qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, check: None,
+        });
+        APP = Box::into_raw(a);
+        let cls = wide("AimLensMain");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: icon,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: icon,
+        };
+        RegisterClassExW(&wc);
+        register_test_class(hinst);
+        register_check_class(hinst);
+        let title = wide("Aim Lens recorder");
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 10, 10, null_mut(), null_mut(), hinst, null());
+        app().hwnd = hwnd;
+        tray(true);
+        SetTimer(hwnd, ID_TIMER, 250, None);
+        log(&format!("Aim Lens {} started", env!("CARGO_PKG_VERSION")));
+        write_status(true);
+        if open_window {
+            open_studio();
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- aim test
+
+const TARGETS_PER_ROUND: u32 = 25;
+const TARGET_RADIUS_DEG: f64 = 1.2;
+
+#[derive(PartialEq, Clone, Copy)]
+enum TState {
+    Intro,
+    Playing,
+    Between,
+    Results,
+}
+
+struct Round {
+    mult: f64,
+    hits: u32,
+    misses: u32,
+    times: Vec<f64>,
+    evs: Vec<Ev>,
+}
+
+struct AimTest {
+    hwnd: HWND,
+    w: i32,
+    h: i32,
+    ppd: f64,
+    set: Settings,
+    state: TState,
+    rounds: Vec<Round>,
+    cur: usize,
+    yaw: f64,
+    pitch: f64,
+    target: (f64, f64),
+    spawn_qpc: i64,
+    start_qpc: i64,
+    n_target: u32,
+    rng: Rng,
+    last_paint: i64,
+    font: HFONT,
+    font_big: HFONT,
+    results: Vec<report::AimTestRow>,
+    best: usize,
+    flash: i64,
+}
+
+fn register_test_class(hinst: HINSTANCE) {
+    let cls = wide("AimLensTest");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(test_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: app().icon,
+        hCursor: null_mut(),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: app().icon,
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
+
+fn start_test() {
+    let a = app();
+    if a.session.is_some() || a.test.is_some() || a.check.is_some() {
+        return;
+    }
+    let cfg = Config::load(&a.base);
+    a.cfg = cfg.clone();
+    log("aim test started");
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let mut rng = Rng::new(qpc() as u64);
+    let mut mults = vec![0.85, 1.0, 1.15];
+    for i in (1..mults.len()).rev() {
+        let j = (rng.next() % (i as u64 + 1)) as usize;
+        mults.swap(i, j);
+    }
+    let rounds = mults.iter().map(|&m| Round { mult: m, hits: 0, misses: 0, times: Vec::new(), evs: Vec::new() }).collect();
+    let t = Box::new(AimTest {
+        hwnd: null_mut(), w, h, ppd: w as f64 / cfg.fov, set: cfg.settings(), state: TState::Intro, rounds, cur: 0,
+        yaw: 0.0, pitch: 0.0, target: (0.0, 0.0), spawn_qpc: 0, start_qpc: qpc(), n_target: 0, rng, last_paint: 0,
+        font: make_font(13.0, false, a.scale), font_big: make_font(24.0, true, a.scale), results: Vec::new(), best: 0, flash: 0,
+    });
+    a.test = Some(t);
+    let cls = wide("AimLensTest");
+    let title = wide("Aim Lens - aim test");
+    unsafe {
+        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_VISIBLE, 0, 0, w, h, null_mut(), null_mut(), a.hinst, null());
+        a.test.as_mut().unwrap().hwnd = hw;
+        SetForegroundWindow(hw);
+        register_mouse(hw, false);
+        let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+        ClipCursor(&rc);
+        while ShowCursor(0) >= 0 {}
+        SetCapture(hw);
+    }
+    write_status(true);
+}
+
+fn spawn_target(t: &mut AimTest) {
+    let half_h = t.set.fov / 2.0;
+    let half_v = half_h * t.h as f64 / t.w as f64;
+    for attempt in 0..60 {
+        let shrink = 1.0 - attempt as f64 / 80.0;
+        let d = t.rng.range(8.0, 35.0) * shrink;
+        let a = t.rng.range(0.0, std::f64::consts::TAU);
+        let (dy, dp) = (d * a.cos(), d * a.sin());
+        let np = t.pitch + dp;
+        if dy.abs() <= 0.85 * half_h && dp.abs() <= 0.85 * half_v && np.abs() <= 30.0 {
+            t.target = (t.yaw + dy, np);
+            t.spawn_qpc = qpc();
+            return;
+        }
+    }
+    t.target = (t.yaw + 10.0, t.pitch);
+    t.spawn_qpc = qpc();
+}
+
+fn test_raw(lparam: LPARAM) {
+    let freq = app().qpc_freq;
+    let Some(t) = app().test.as_mut() else { return };
+    let Some(r) = read_raw(lparam) else { return };
+    if r.absolute {
+        return;
+    }
+    let now = qpc();
+    // keep the hidden pointer in the middle so it never sits on a screen edge
+    unsafe { SetCursorPos(t.w / 2, t.h / 2) };
+    if t.state == TState::Playing {
+        let round = &mut t.rounds[t.cur];
+        let dpc = t.set.deg_per_count() * round.mult;
+        t.yaw += r.dx as f64 * dpc;
+        t.pitch = (t.pitch - r.dy as f64 * dpc).clamp(-85.0, 85.0);
+        let t_us = ((now - t.start_qpc) as i128 * 1_000_000 / freq as i128) as u64;
+        let mut flags = rec::FOCUS;
+        if r.buttons & RI_LEFT_DOWN != 0 {
+            flags |= rec::L_DOWN;
+        }
+        if r.buttons & RI_LEFT_UP != 0 {
+            flags |= rec::L_UP;
+        }
+        if r.dx != 0 || r.dy != 0 || flags != rec::FOCUS {
+            round.evs.push(Ev { t_us, dx: r.dx.clamp(-32768, 32767) as i16, dy: r.dy.clamp(-32768, 32767) as i16, flags, dev: 0 });
+        }
+        if r.buttons & RI_LEFT_DOWN != 0 {
+            let d = ((t.yaw - t.target.0).powi(2) + (t.pitch - t.target.1).powi(2)).sqrt();
+            if d <= TARGET_RADIUS_DEG {
+                round.hits += 1;
+                round.times.push((now - t.spawn_qpc) as f64 * 1000.0 / freq as f64);
+                t.n_target += 1;
+                t.flash = now;
+                if t.n_target >= TARGETS_PER_ROUND {
+                    t.state = if t.cur + 1 < t.rounds.len() { TState::Between } else { TState::Results };
+                    if t.state == TState::Results {
+                        finish_test_results(t);
+                    }
+                } else {
+                    spawn_target(t);
+                }
+            } else {
+                round.misses += 1;
+            }
+        }
+    }
+    unsafe {
+        InvalidateRect(t.hwnd, null(), 0);
+        if (now - t.last_paint) * 1000 / freq >= 4 {
+            UpdateWindow(t.hwnd);
+        }
+    }
+}
+
+fn finish_test_results(t: &mut AimTest) {
+    t.results.clear();
+    for r in &t.rounds {
+        let set = Settings { sens: t.set.sens * r.mult, ..t.set };
+        let sm = analysis::analyze(&r.evs, &set);
+        let avg = if r.times.is_empty() { 0.0 } else { r.times.iter().sum::<f64>() / r.times.len() as f64 };
+        t.results.push(report::AimTestRow { label: String::new(), mult: r.mult, hits: r.hits, misses: r.misses, avg_ms: avg, over_pct: sm.over_pct });
+    }
+    // present in sensitivity order
+    t.results.sort_by(|a, b| a.mult.partial_cmp(&b.mult).unwrap());
+    let mut best = 0;
+    for (i, r) in t.results.iter().enumerate() {
+        if report::score(r) > report::score(&t.results[best]) {
+            best = i;
+        }
+    }
+    t.best = best;
+}
+
+fn close_test() {
+    let a = app();
+    let Some(t) = a.test.take() else { return };
+    unsafe {
+        ClipCursor(null());
+        while ShowCursor(1) < 0 {}
+        ReleaseCapture();
+        unregister_mouse();
+        DestroyWindow(t.hwnd);
+    }
+    if t.state == TState::Results && !t.results.is_empty() {
+        let hp = a.base.join("aimtest_history.csv");
+        let mut row = vec![now_label(false), format!("{:.2}", t.set.sens * t.results[t.best].mult)];
+        for r in &t.results {
+            row.push(format!("{:.2}", report::score(r)));
+        }
+        // detail per setting: mult:hits:misses:avg_ms:over%
+        for r in &t.results {
+            row.push(format!("{:.2}:{}:{}:{:.0}:{:.0}", r.mult, r.hits, r.misses, r.avg_ms, r.over_pct));
+        }
+        store::append_csv(&hp, &row);
+        let html = report::aimtest_html(&t.results, &t.set, &now_label(false), t.best, &store::read_csv(&hp));
+        let dir = a.base.join("reports");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join(format!("aimtest-{}.html", now_label(true)));
+        let _ = std::fs::write(&out, html);
+        log(&format!("aim test finished: best sensitivity {:.2}", t.set.sens * t.results[t.best].mult));
+        open_studio();
+    } else {
+        log("aim test stopped before the end");
+    }
+    write_status(true);
+}
+
+fn draw_text(dc: HDC, text: &str, rc: &mut RECT, flags: u32) {
+    let w: Vec<u16> = text.encode_utf16().collect();
+    unsafe { DrawTextW(dc, w.as_ptr(), w.len() as i32, rc, flags) };
+}
+
+fn paint_test(t: &mut AimTest) {
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(t.hwnd, &mut ps);
+        let mdc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, t.w, t.h);
+        let old_bmp = SelectObject(mdc, bmp);
+        let bg = CreateSolidBrush(0x001A1715);
+        let full = RECT { left: 0, top: 0, right: t.w, bottom: t.h };
+        FillRect(mdc, &full, bg);
+        DeleteObject(bg);
+        let cx = t.w as f64 / 2.0;
+        let cy = t.h as f64 / 2.0;
+        // world grid every 10 degrees
+        let grid = CreatePen(PS_SOLID, 1, 0x002C2723);
+        let horizon = CreatePen(PS_SOLID, 1, 0x00483F38);
+        let oldp = SelectObject(mdc, grid);
+        let half_h = t.set.fov / 2.0 + 10.0;
+        let half_v = half_h * t.h as f64 / t.w as f64 + 10.0;
+        let mut g = ((t.yaw - half_h) / 10.0).floor() * 10.0;
+        while g <= t.yaw + half_h {
+            let x = (cx + (g - t.yaw) * t.ppd) as i32;
+            MoveToEx(mdc, x, 0, null_mut());
+            LineTo(mdc, x, t.h);
+            g += 10.0;
+        }
+        let mut g = ((t.pitch - half_v) / 10.0).floor() * 10.0;
+        while g <= t.pitch + half_v {
+            let y = (cy - (g - t.pitch) * t.ppd) as i32;
+            SelectObject(mdc, if g.abs() < 1e-6 { horizon } else { grid });
+            MoveToEx(mdc, 0, y, null_mut());
+            LineTo(mdc, t.w, y);
+            g += 10.0;
+        }
+        SelectObject(mdc, oldp);
+        DeleteObject(grid);
+        DeleteObject(horizon);
+        SetBkMode(mdc, TRANSPARENT as i32);
+        let freq = app().qpc_freq;
+        if t.state == TState::Playing {
+            // target
+            let tx = cx + (t.target.0 - t.yaw) * t.ppd;
+            let ty = cy - (t.target.1 - t.pitch) * t.ppd;
+            let rad = TARGET_RADIUS_DEG * t.ppd;
+            let fill = CreateSolidBrush(0x003072F4);
+            let ring = CreatePen(PS_SOLID, 2, 0x00FFFFFF);
+            let ob = SelectObject(mdc, fill);
+            let op = SelectObject(mdc, ring);
+            Ellipse(mdc, (tx - rad) as i32, (ty - rad) as i32, (tx + rad) as i32, (ty + rad) as i32);
+            SelectObject(mdc, ob);
+            SelectObject(mdc, op);
+            DeleteObject(fill);
+            DeleteObject(ring);
+            let r = &t.rounds[t.cur];
+            SelectObject(mdc, t.font);
+            SetTextColor(mdc, 0x00DDDDDD);
+            let mut rc = RECT { left: 24, top: 18, right: t.w - 24, bottom: 80 };
+            draw_text(mdc, &format!("Round {} of 3  ·  target {} of {}  ·  hits {}  ·  misses {}  ·  Esc to stop", t.cur + 1, t.n_target + 1, TARGETS_PER_ROUND, r.hits, r.misses), &mut rc, DT_LEFT);
+        }
+        // crosshair (green, brief white flash on a hit)
+        let col = if (qpc() - t.flash) * 1000 / freq < 120 { 0x00FFFFFF } else { 0x0076E600 };
+        let cp = CreatePen(PS_SOLID, 2, col);
+        let op = SelectObject(mdc, cp);
+        let (ix, iy) = (cx as i32, cy as i32);
+        for (x1, y1, x2, y2) in [(ix - 11, iy, ix - 4, iy), (ix + 4, iy, ix + 11, iy), (ix, iy - 11, ix, iy - 4), (ix, iy + 4, ix, iy + 11)] {
+            MoveToEx(mdc, x1, y1, null_mut());
+            LineTo(mdc, x2, y2);
+        }
+        SelectObject(mdc, op);
+        DeleteObject(cp);
+
+        let panel = |title: &str, body: &str| {
+            SelectObject(mdc, t.font_big);
+            SetTextColor(mdc, 0x00FFFFFF);
+            let mut rc = RECT { left: t.w / 6, top: t.h / 5, right: t.w * 5 / 6, bottom: t.h / 5 + 80 };
+            draw_text(mdc, title, &mut rc, DT_CENTER | DT_WORDBREAK);
+            SelectObject(mdc, t.font);
+            SetTextColor(mdc, 0x00DDDDDD);
+            let mut rc = RECT { left: t.w / 5, top: t.h / 5 + 90, right: t.w * 4 / 5, bottom: t.h };
+            draw_text(mdc, body, &mut rc, DT_CENTER | DT_WORDBREAK);
+        };
+        match t.state {
+            TState::Intro => panel(
+                "Aim test",
+                &format!("Three rounds of {} targets. Each round uses a slightly different sensitivity around your {:.2}, and you won't be told which. Turn with the mouse and click each orange target as fast as you can without missing.\n\nPlay it when you are not in a game. Space to start, Esc to stop.", TARGETS_PER_ROUND, t.set.sens),
+            ),
+            TState::Between => panel(&format!("Round {} done", t.cur + 1), "Take a breath. Press Space for the next round."),
+            TState::Results => {
+                let mut body = String::new();
+                for (i, r) in t.results.iter().enumerate() {
+                    let acc = r.hits as f64 * 100.0 / (r.hits + r.misses).max(1) as f64;
+                    body += &format!("{}Sensitivity {:.2}:  {:.0}% accuracy,  {:.0} ms per target,  score {:.2}\n", if i == t.best { "Best:  " } else { "" }, t.set.sens * r.mult, acc, r.avg_ms, report::score(r));
+                }
+                body += "\nPress Esc to close. The full results open in your browser.";
+                panel("Results", &body);
+            }
+            TState::Playing => {}
+        }
+        BitBlt(hdc, 0, 0, t.w, t.h, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+        EndPaint(t.hwnd, &ps);
+        t.last_paint = qpc();
+    }
+}
+
+unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if APP.is_null() || app().test.is_none() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    match msg {
+        WM_INPUT => {
+            test_raw(lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_PAINT => {
+            if let Some(t) = app().test.as_mut() {
+                paint_test(t);
+            }
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_KEYDOWN => {
+            let key = wp as u16;
+            if key == VK_ESCAPE {
+                close_test();
+                return 0;
+            }
+            if key == VK_SPACE {
+                if let Some(t) = app().test.as_mut() {
+                    match t.state {
+                        TState::Intro => {
+                            t.state = TState::Playing;
+                            t.n_target = 0;
+                            spawn_target(t);
+                        }
+                        TState::Between => {
+                            t.cur += 1;
+                            t.n_target = 0;
+                            t.state = TState::Playing;
+                            spawn_target(t);
+                        }
+                        _ => {}
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
+        }
+        WM_ACTIVATE => {
+            // keep the pointer locked while the test window is active
+            if (wp & 0xFFFF) != 0 {
+                if let Some(t) = app().test.as_ref() {
+                    let rc = RECT { left: 0, top: 0, right: t.w, bottom: t.h };
+                    ClipCursor(&rc);
+                }
+            }
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+
+// ---------------------------------------------------------------- mouse check
+// While a game is in front, Windows bundles the mouse messages that background
+// programs get (about 125 a second). This check runs with Aim Lens in front,
+// so it sees every report the mouse sends.
+
+const CHECK_MS: f64 = 4000.0;
+
+struct MouseCheck {
+    hwnd: HWND,
+    evs: Vec<Ev>,
+    start_qpc: i64,
+    fast_ms: f64,
+    last_t: u64,
+    result: Option<String>,
+    font: HFONT,
+    font_big: HFONT,
+}
+
+fn register_check_class(hinst: HINSTANCE) {
+    let cls = wide("AimLensCheck");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(check_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: app().icon,
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: app().icon,
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
+
+fn start_check() {
+    let a = app();
+    if a.session.is_some() || a.test.is_some() || a.check.is_some() {
+        return;
+    }
+    let c = Box::new(MouseCheck {
+        hwnd: null_mut(), evs: Vec::new(), start_qpc: qpc(), fast_ms: 0.0, last_t: 0, result: None,
+        font: make_font(12.0, false, a.scale), font_big: make_font(18.0, true, a.scale),
+    });
+    a.check = Some(c);
+    let cls = wide("AimLensCheck");
+    let title = wide("Aim Lens - check mouse");
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (w, h) = (s(680.0), s(380.0));
+    unsafe {
+        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, (sw - w) / 2, (sh - h) / 2, w, h, null_mut(), null_mut(), a.hinst, null());
+        a.check.as_mut().unwrap().hwnd = hw;
+        SetForegroundWindow(hw);
+        register_mouse(hw, false);
+    }
+    log("mouse check started");
+    write_status(true);
+}
+
+fn check_raw(lparam: LPARAM) {
+    let freq = app().qpc_freq;
+    let base = app().base.clone();
+    let Some(c) = app().check.as_mut() else { return };
+    if c.result.is_some() {
+        return;
+    }
+    let Some(r) = read_raw(lparam) else { return };
+    if r.absolute || (r.dx == 0 && r.dy == 0) {
+        return;
+    }
+    let t_us = ((qpc() - c.start_qpc) as i128 * 1_000_000 / freq as i128) as u64;
+    let fast = r.dx.unsigned_abs() + r.dy.unsigned_abs() >= 3;
+    if fast && !c.evs.is_empty() && t_us - c.last_t < 50_000 {
+        c.fast_ms += (t_us - c.last_t) as f64 / 1000.0;
+    }
+    c.last_t = t_us;
+    let dev = 0u8;
+    c.evs.push(Ev { t_us, dx: r.dx.clamp(-32768, 32767) as i16, dy: r.dy.clamp(-32768, 32767) as i16, flags: 0, dev });
+    if c.fast_ms >= CHECK_MS {
+        let sm = analysis::analyze(&c.evs, &Settings::new(800.0, 6.0, 100.0));
+        let hz = sm.poll_hz_nominal;
+        // share of reports that came after a long gap (a 4 s check is too short for "per minute")
+        let gap_share = sm.hiccups_per_min / (60.0 * hz.max(1.0)) * 100.0;
+        store::write_mouse_check(&base, hz, sm.poll_steady_pct, gap_share, sm.glitches, &now_label(false));
+        store::log(&base, "recorder", &format!("mouse check: {:.0} Hz, {:.0}% on time, {:.2}% after a long gap, {} sensor jumps", hz, sm.poll_steady_pct, gap_share, sm.glitches));
+        let verdict = if hz <= 125.0 {
+            "Your mouse sends only 125 reports a second. On a 240 Hz screen the crosshair then moves every second frame, which feels juddery. Set the polling rate (report rate) to 1000 Hz in your mouse software, then check again."
+        } else if sm.poll_steady_pct < 85.0 || gap_share > 1.0 {
+            "The reports arrive unevenly. Try another USB port on the back of the PC (not a hub or the front panel), keep a wireless receiver close to the mouse, and if you use 4000 or 8000 Hz, try 1000 or 2000 Hz."
+        } else if sm.glitches >= 3 {
+            "The rate is fine, but the sensor jumped a few times. Clean the sensor and check the mouse pad."
+        } else {
+            "That's a good, steady signal. Judder isn't coming from the mouse connection."
+        };
+        c.result = Some(format!(
+            "About {:.0} reports a second, {:.0}% on time, {:.1}% after a long gap.\n\n{}\n\nEsc or the X closes this window. The result is saved in Aim Lens.",
+            hz, sm.poll_steady_pct, gap_share, verdict
+        ));
+    }
+    unsafe { InvalidateRect(c.hwnd, null(), 0) };
+}
+
+fn paint_check(c: &mut MouseCheck) {
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(c.hwnd, &mut ps);
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(c.hwnd, &mut rc);
+        let mdc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+        let ob = SelectObject(mdc, bmp);
+        let bg = CreateSolidBrush(0x00FFFFFF);
+        FillRect(mdc, &rc, bg);
+        DeleteObject(bg);
+        SetBkMode(mdc, TRANSPARENT as i32);
+        SetTextColor(mdc, 0x00191919);
+        let pad = rc.right / 16;
+        SelectObject(mdc, c.font_big);
+        let mut t = RECT { left: pad, top: pad / 2, right: rc.right - pad, bottom: pad / 2 + rc.bottom / 6 };
+        draw_text(mdc, if c.result.is_some() { "Mouse check done" } else { "Check mouse" }, &mut t, DT_LEFT);
+        SelectObject(mdc, c.font);
+        let mut body = RECT { left: pad, top: pad / 2 + rc.bottom / 6, right: rc.right - pad, bottom: rc.bottom - pad };
+        match &c.result {
+            Some(r) => draw_text(mdc, r, &mut body, DT_LEFT | DT_WORDBREAK),
+            None => {
+                draw_text(mdc, "Keep this window in front and move your mouse in big, fast circles on the pad until the bar is full (about 4 seconds of fast movement). Clicks don't matter. Esc cancels.", &mut body, DT_LEFT | DT_WORDBREAK);
+                let frac = (c.fast_ms / CHECK_MS).clamp(0.0, 1.0);
+                let y = rc.bottom - pad - rc.bottom / 10;
+                let full = RECT { left: pad, top: y, right: rc.right - pad, bottom: y + rc.bottom / 14 };
+                let gray = CreateSolidBrush(0x00E4E4E4);
+                FillRect(mdc, &full, gray);
+                DeleteObject(gray);
+                let done = RECT { left: pad, top: y, right: pad + ((full.right - pad) as f64 * frac) as i32, bottom: full.bottom };
+                let blue = CreateSolidBrush(0x00E07D25);
+                FillRect(mdc, &done, blue);
+                DeleteObject(blue);
+            }
+        }
+        BitBlt(hdc, 0, 0, rc.right, rc.bottom, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, ob);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+        EndPaint(c.hwnd, &ps);
+    }
+}
+
+fn close_check() {
+    let a = app();
+    let Some(c) = a.check.take() else { return };
+    unsafe {
+        unregister_mouse();
+        DestroyWindow(c.hwnd);
+    }
+    write_status(true);
+}
+
+unsafe extern "system" fn check_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if APP.is_null() || app().check.is_none() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    match msg {
+        WM_INPUT => {
+            check_raw(lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_PAINT => {
+            if let Some(c) = app().check.as_mut() {
+                paint_check(c);
+            }
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            close_check();
+            return 0;
+        }
+        WM_CLOSE => {
+            close_check();
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}

@@ -1,0 +1,432 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! Aim Lens Studio: the window. It reads what the tray recorder saved,
+//! shows sessions, compares them and edits the settings. It never touches
+//! the mouse or the game itself; the recorder does the listening.
+
+mod pages;
+mod theme;
+mod widgets;
+
+use aimlens::store::{self, Config, SessionData, SessionEntry, Status};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Overview,
+    Sessions,
+    Compare,
+    Trends,
+    AimTests,
+    Mouse,
+    Settings,
+    Log,
+}
+
+pub struct Edit {
+    pub stem: String,
+    pub name: String,
+    pub note: String,
+    pub dpi: f64,
+    pub sens: f64,
+    pub ads: f64,
+}
+
+pub struct Studio {
+    pub base: PathBuf,
+    pub cfg: Config,
+    pub cfg_dirty_at: Option<f64>,
+    pub sessions: Vec<SessionEntry>,
+    pub current: Option<String>,
+    pub compare: BTreeSet<String>,
+    pub tab: Tab,
+    pub status: Option<Status>,
+    pub last_poll: f64,
+    pub working: Option<(Receiver<(String, Result<SessionData, String>)>, usize, usize)>,
+    pub log_lines: Vec<String>,
+    pub log_filter: String,
+    pub search: String,
+    pub edit: Option<Edit>,
+    pub confirm_delete: Option<String>,
+    pub toast: Option<(String, f64)>,
+    pub try_mult: f64,
+    pub start_with_windows: bool,
+    pub first: bool,
+    pub demo: bool,
+}
+
+pub fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+impl Studio {
+    fn new(base: PathBuf, demo: bool) -> Studio {
+        let cfg = Config::load(&base);
+        let mut s = Studio {
+            base,
+            cfg,
+            cfg_dirty_at: None,
+            sessions: Vec::new(),
+            current: None,
+            compare: BTreeSet::new(),
+            tab: Tab::Overview,
+            status: None,
+            last_poll: 0.0,
+            working: None,
+            log_lines: Vec::new(),
+            log_filter: String::new(),
+            search: String::new(),
+            edit: None,
+            confirm_delete: None,
+            toast: None,
+            try_mult: 1.0,
+            start_with_windows: recorder::start_with_windows(),
+            first: true,
+            demo,
+        };
+        s.reload();
+        s.analyse_stale();
+        store::log(&s.base, "window", "Aim Lens window opened");
+        s
+    }
+
+    pub fn reload(&mut self) {
+        self.sessions = store::list_sessions(&self.base);
+        if self.current.as_ref().map(|c| !self.sessions.iter().any(|e| &e.stem == c)).unwrap_or(true) {
+            self.current = self.sessions.iter().find(|e| e.meta.data.is_some()).or(self.sessions.first()).map(|e| e.stem.clone());
+        }
+        self.compare.retain(|c| self.sessions.iter().any(|e| &e.stem == c));
+        self.log_lines = store::read_log(&self.base, 2000);
+    }
+
+    pub fn entry(&self, stem: &str) -> Option<&SessionEntry> {
+        self.sessions.iter().find(|e| e.stem == stem)
+    }
+
+    /// Analyses, in the background, every session whose saved result is
+    /// missing or older than this version.
+    pub fn analyse_stale(&mut self) {
+        let todo: Vec<SessionEntry> = self.sessions.iter().filter(|e| !e.fresh()).cloned().collect();
+        self.analyse(todo);
+    }
+
+    pub fn analyse(&mut self, todo: Vec<SessionEntry>) {
+        if todo.is_empty() || self.working.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let base = self.base.clone();
+        let n = todo.len();
+        std::thread::spawn(move || {
+            for e in todo {
+                let r = store::analyse_session(&base, &e);
+                if tx.send((e.stem.clone(), r)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.working = Some((rx, 0, n));
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let t = now();
+        if let Some((rx, done, total)) = &mut self.working {
+            let mut finished = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((stem, r)) => {
+                        *done += 1;
+                        match r {
+                            Ok(_) => store::log(&self.base, "window", &format!("analysed {}", stem)),
+                            Err(e) => store::log(&self.base, "window", &format!("could not analyse {}: {}", stem, e)),
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            if *done >= *total || finished {
+                self.working = None;
+                self.reload();
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if t - self.last_poll > 1.0 {
+            self.last_poll = t;
+            let before = self.status.as_ref().map(|s| s.state.clone());
+            self.status = store::read_status(&self.base);
+            let after = self.status.as_ref().map(|s| s.state.clone());
+            // a recording just ended: pick up the new session
+            if before.as_deref() == Some("recording") && after.as_deref() != Some("recording") {
+                self.reload();
+                self.current = self.sessions.first().map(|e| e.stem.clone());
+                self.toast("Your new session is ready.");
+            }
+            if self.tab == Tab::Log {
+                self.log_lines = store::read_log(&self.base, 2000);
+            }
+            if before.as_deref() == Some("aimtest") || before.as_deref() == Some("check") {
+                self.reload();
+            }
+        }
+        // save settings a moment after the last change
+        if let Some(at) = self.cfg_dirty_at {
+            if t - at > 0.6 && !ctx.input(|i| i.pointer.any_down()) {
+                self.cfg.save(&self.base);
+                self.cfg_dirty_at = None;
+                store::log(&self.base, "window", &format!("settings saved: DPI {}, sens {}, ADS {}, FOV {}", self.cfg.dpi, self.cfg.sens, self.cfg.ads, self.cfg.fov));
+                self.toast("Saved. New recordings use these settings.");
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+    }
+
+    pub fn toast(&mut self, text: &str) {
+        self.toast = Some((text.to_string(), now()));
+    }
+
+    pub fn recorder_alive(&self) -> bool {
+        match &self.status {
+            Some(s) => s.state != "off" && store::unix_now().saturating_sub(s.updated_unix) < 10,
+            None => false,
+        }
+    }
+
+    pub fn send(&mut self, cmd: usize) {
+        if self.demo {
+            self.toast("Demo mode: the recorder isn't running.");
+            return;
+        }
+        match recorder::send(&self.base, cmd) {
+            Ok(()) => {}
+            Err(e) => self.toast(&e),
+        }
+    }
+}
+
+impl eframe::App for Studio {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.first {
+            self.first = false;
+            #[cfg(windows)]
+            recorder::dark_title_bar();
+        }
+        self.poll(&ctx);
+        pages::frame(self, ui);
+    }
+}
+
+fn base_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut base = base_dir();
+    let demo = args.iter().any(|a| a == "--demo");
+    if let Some(i) = args.iter().position(|a| a == "--home") {
+        if let Some(p) = args.get(i + 1) {
+            base = PathBuf::from(p);
+        }
+    }
+    if demo {
+        base = make_demo_home();
+    }
+    // make sure the recorder runs, so recording keeps working after this window closes
+    if !demo {
+        recorder::ensure_running(&base);
+    }
+    let icon = egui::IconData { rgba: theme::icon_rgba(64), width: 64, height: 64 };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Aim Lens")
+            .with_app_id("aimlens")
+            .with_inner_size([1280.0, 860.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_icon(std::sync::Arc::new(icon)),
+        persist_window: false,
+        ..Default::default()
+    };
+    let r = eframe::run_native(
+        "Aim Lens",
+        options,
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(Studio::new(base, demo)))
+        }),
+    );
+    if let Err(e) = r {
+        eprintln!("window error: {e}");
+    }
+}
+
+/// A folder with simulated sessions, to look around without playing.
+fn make_demo_home() -> PathBuf {
+    use aimlens::analysis::Settings;
+    use aimlens::synth::{self, Profile};
+    let home = std::env::temp_dir().join("aimlens-demo");
+    let sess = store::sessions_dir(&home);
+    if !sess.exists() {
+        let _ = std::fs::create_dir_all(&sess);
+        let profiles = [
+            ("2026-12-18 21:10", 5.0, Profile::high_sens()),
+            ("2026-12-19 20:40", 5.0, Profile::trigger_happy()),
+            ("2026-12-20 22:05", 4.5, Profile::good()),
+            ("2026-12-21 21:30", 3.1, Profile::low_sens()),
+            ("2026-12-22 16:54", 3.1, Profile::good()),
+        ];
+        for (i, (date, sens, p)) in profiles.iter().enumerate() {
+            let set = Settings::new(1600.0, *sens, 100.0);
+            let evs = synth::session(p, &set, 900.0, 40 + i as u64);
+            let mut h = std::collections::BTreeMap::new();
+            h.insert("started".to_string(), date.to_string());
+            h.insert("dpi".to_string(), "1600".to_string());
+            h.insert("sens".to_string(), sens.to_string());
+            h.insert("ads".to_string(), "0.55".to_string());
+            h.insert("title".to_string(), "Call of Duty".to_string());
+            h.insert("background".to_string(), "0".to_string());
+            let stem = format!("aim-{}", date.replace(' ', "_").replace(':', "-"));
+            if let Ok(mut w) = aimlens::rec::Writer::create(&sess.join(format!("{stem}.aimrec")), &h) {
+                for e in &evs {
+                    let _ = w.push(e);
+                }
+                let _ = w.finish();
+            }
+        }
+        let cfg = Config { dpi: 1600.0, sens: 3.1, ads: 0.55, fov: 100.0, ..Default::default() };
+        cfg.save(&home);
+        store::write_mouse_check(&home, 1000.0, 99.2, 0.0, 0, "2026-12-22 17:20");
+        store::append_csv(&home.join("aimtest_history.csv"), &["2026-12-21 18:00".into(), "4.25".into(), "2.10".into(), "1.95".into(), "1.70".into(), "0.85:25:3:520:12".into(), "1.00:25:5:540:20".into(), "1.15:25:8:560:31".into()]);
+        store::append_csv(&home.join("aimtest_history.csv"), &["2026-12-22 18:00".into(), "4.25".into(), "2.25".into(), "2.05".into(), "1.80".into(), "0.85:25:2:500:10".into(), "1.00:25:4:520:18".into(), "1.15:25:7:540:28".into()]);
+        store::log(&home, "demo", "demo folder made");
+    }
+    home
+}
+
+/// Talking to the tray recorder (AimLens.exe).
+mod recorder {
+    use std::path::Path;
+
+    #[cfg(windows)]
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_COMMAND};
+
+    #[cfg(windows)]
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[cfg(windows)]
+    fn find() -> windows_sys::Win32::Foundation::HWND {
+        let cls = wide("AimLensMain");
+        unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) }
+    }
+
+    #[cfg(windows)]
+    pub fn ensure_running(base: &Path) {
+        if find().is_null() {
+            let exe = base.join("AimLens.exe");
+            if exe.exists() {
+                let _ = std::process::Command::new(exe).arg("--tray").spawn();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn ensure_running(_base: &Path) {}
+
+    #[cfg(windows)]
+    pub fn send(base: &Path, cmd: usize) -> Result<(), String> {
+        let mut h = find();
+        if h.is_null() {
+            ensure_running(base);
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                h = find();
+                if !h.is_null() {
+                    break;
+                }
+            }
+        }
+        if h.is_null() {
+            return Err("The recorder (AimLens.exe) isn't running. Put it next to this window's .exe and start it.".into());
+        }
+        unsafe { PostMessageW(h, WM_COMMAND, cmd, 0) };
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn send(_base: &Path, _cmd: usize) -> Result<(), String> {
+        Err("The recorder only runs on Windows.".into())
+    }
+
+    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+    #[cfg(windows)]
+    pub fn start_with_windows() -> bool {
+        use windows_sys::Win32::System::Registry::*;
+        let key = wide(RUN_KEY);
+        let val = wide("AimLens");
+        let mut size = 0u32;
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) == 0 }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_with_windows() -> bool {
+        false
+    }
+
+    /// Adds or removes the recorder from the user's startup programs
+    /// (HKEY_CURRENT_USER, no administrator rights needed).
+    #[cfg(windows)]
+    pub fn set_start_with_windows(base: &Path, on: bool) -> bool {
+        use windows_sys::Win32::System::Registry::*;
+        let key = wide(RUN_KEY);
+        let val = wide("AimLens");
+        unsafe {
+            if on {
+                let cmd = format!("\"{}\" --tray", base.join("AimLens.exe").display());
+                let data = wide(&cmd);
+                RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), REG_SZ, data.as_ptr() as *const _, (data.len() * 2) as u32) == 0
+            } else {
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr()) == 0
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn set_start_with_windows(_base: &Path, _on: bool) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    pub fn dark_title_bar() {
+        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let h = unsafe { GetForegroundWindow() };
+        if !h.is_null() {
+            let on: i32 = 1;
+            unsafe { DwmSetWindowAttribute(h, 20, &on as *const i32 as *const _, 4) };
+        }
+    }
+
+    pub fn open(p: &Path) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            let w = wide(&p.to_string_lossy());
+            let op = wide("open");
+            unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+        }
+    }
+}
+
+pub use recorder::{open as open_path, set_start_with_windows};
