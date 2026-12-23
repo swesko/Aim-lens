@@ -1,24 +1,83 @@
-# Aim Lens 2.1
+# Aim Lens
 
-A lightweight mouse-aim tracker for shooters on Windows: Call of Duty, Valorant, Counter-Strike 2, Apex Legends, Overwatch 2, Fortnite, Marvel Rivals, and any other game you add. It records your mouse while a game is in front and explains your aim afterwards in plain words: flicks that go past or stop short, time to settle, hand wobble, shots fired while still moving, and whether your mouse signal is clean.
+A lightweight mouse-aim coach for shooters on Windows. It records your mouse while a game is in front, then explains your aim in plain words: flicks that go past the target or stop short, time to settle, hand wobble, shots fired while still moving, and whether your mouse signal is clean.
+
+Works with Call of Duty, Valorant, Counter-Strike 2, Apex Legends, Overwatch 2, Fortnite and Marvel Rivals, and any other shooter you add.
+
+![Overview](docs/screenshots/overview.png)
+
+## Download
+
+Get the latest version from the [Releases](../../releases) page.
+
+| File | What it is |
+|---|---|
+| `AimLens-<version>-win-x64.zip` | The full app for Windows 10 and 11: the tray recorder and the window. |
+| `AimLens-<version>-linux-x64.zip` | The window and the command-line reports for Linux, to look at sessions recorded on Windows. Recording itself needs Windows. |
+
+On Windows, unzip both `.exe` files into one folder (for example `Documents\AimLens`) and open `AimLensStudio.exe`. The files aren't signed, so Windows may show "Windows protected your PC": click **More info**, then **Run anyway**.
+
+## What you get
+
+- **Tray recorder** (`AimLens.exe`, under 1 MB): about 2 to 4 MB of RAM and next to no CPU. Records only while a game you switched on is in front, and stops 90 seconds after you leave it.
+- **The window** (`AimLensStudio.exe`): close it while you play.
+  - **Overview**: the short answer for a session, the key numbers, and a slider that shows what a different sensitivity would do.
+  - **Sessions**: every recording with its game. Rename, add notes, fix settings, filter by game.
+  - **Compare**: up to 6 sessions overlaid, from the same game or different ones.
+  - **Trends**: every session in order, with sensitivity and game changes marked.
+  - **Aim test**: real hits and misses at your sensitivity, 15% lower and 15% higher, without telling you which is which.
+  - **Mouse check**: your mouse's real report rate in about 4 seconds.
+  - **Settings**: mouse DPI and a games list with each game's sensitivity, ADS multiplier, field of view and window title.
+
+| Sessions | Compare |
+|---|---|
+| ![Sessions](docs/screenshots/sessions.png) | ![Compare](docs/screenshots/compare.png) |
+
+| Trends | Settings |
+|---|---|
+| ![Trends](docs/screenshots/trends.png) | ![Settings](docs/screenshots/settings.png) |
+
+The screenshots show simulated sessions.
+
+## Games
+
+| Game | Degrees per mouse count at sensitivity 1 | Right button = aim down sights |
+|---|---|---|
+| Call of Duty (Black Ops 7, Black Ops 6, Warzone, MW) | 0.0066 | yes |
+| Valorant | 0.07 | yes |
+| Counter-Strike 2 | 0.022 | no |
+| Apex Legends | 0.022 | yes |
+| Overwatch 2 | 0.0066 | no |
+| Fortnite (X-axis sensitivity in %) | 0.005555 | yes |
+| Marvel Rivals | 0.0175 | no |
+
+For any other game, **Add another game** asks for its window title and the distance your mouse travels for a full 360° turn, and works out the game's scale from that.
 
 ## Anti-cheat safety
+
 - Reads the mouse with standard Windows Raw Input, like any program can.
 - Spots the game only by the title and class name of the window in front.
-- Never opens or reads the game process, draws no overlay, sends no input, needs no admin rights.
+- Never opens or reads the game process, draws no overlay, sends no input, installs no hooks or drivers, needs no admin rights.
 
-## Parts
-- `AimLens.exe` (`src/main.rs`, `src/win.rs`): tiny tray recorder, Aim test and mouse check.
-- `AimLensStudio.exe` (`src/studio/`): the window (egui) with Overview, Sessions, Compare overlays, Trends, Aim tests, Mouse, Settings and Log.
-- `src/analysis.rs`: the analysis. `src/games.rs`: the games list and each game's sensitivity scale. `src/store.rs`: settings and the session index. `src/synth.rs`: simulated players for tests.
+Only each game's maker can say for certain what its anti-cheat accepts.
 
-## Build
-Cross-compile from Linux with mingw:
+## Limits
+
+- It can't see targets or hits in the game. Flick quality is judged from how the mouse moves around your shots, and "misses" are estimates. The Aim test gives real hit counts.
+- While a game is in front, Windows hands background programs the mouse in bundles of about 125 a second. No movement is lost; the Mouse check measures the real rate.
+
+## Build from source
 
 ```
-rustup target add x86_64-pc-windows-gnu
-cargo build --release --target x86_64-pc-windows-gnu
 cargo test
+cargo build --release --target x86_64-pc-windows-gnu
+cargo build --release
 ```
+
+The second line makes the Windows `.exe` files (cross-compiled with mingw). The third builds the Linux window and command line.
+
+- `src/main.rs`, `src/win.rs`: tray recorder, Aim test and mouse check (Windows only).
+- `src/studio/`: the window (egui).
+- `src/analysis.rs`: the analysis. `src/games.rs`: the games list and each game's scale. `src/store.rs`: settings and the session index. `src/synth.rs`: simulated players for tests.
 
 See `USER-GUIDE.txt` for how to use it.
