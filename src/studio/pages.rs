@@ -4,6 +4,7 @@ use super::theme::*;
 use super::widgets::*;
 use super::{now, open_path, set_start_with_windows, Edit, Studio, Tab};
 use aimlens::analysis::{COD_YAW, HEAD_30M_DEG};
+use aimlens::games;
 use aimlens::store::{self, cm_per_360, SessionData, SessionEntry};
 use egui::{vec2, Align, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 
@@ -14,6 +15,70 @@ const CMD_CHECK: usize = 107;
 
 const LANDING_LABELS: [&str; 7] = ["far\nshort", "short", "a bit\nshort", "on\ntarget", "a bit\npast", "past", "far\npast"];
 const CTX_LABELS: [&str; 4] = ["stopped", "following", "still\nflicking", "correcting"];
+
+/// The yaw a session was analysed with (sessions cached before 2.1 have none).
+fn yaw_of(d: &SessionData) -> f64 {
+    if d.yaw > 0.0 {
+        d.yaw
+    } else {
+        COD_YAW
+    }
+}
+
+fn game_of(d: &SessionData) -> String {
+    if d.game.is_empty() {
+        "Call of Duty".into()
+    } else {
+        d.game.clone()
+    }
+}
+
+fn game_id_of(d: &SessionData) -> String {
+    if d.game_id.is_empty() {
+        "cod".into()
+    } else {
+        d.game_id.clone()
+    }
+}
+
+/// Does a session pass the game filter?
+fn in_filter(st: &Studio, e: &SessionEntry) -> bool {
+    match (&st.game_filter, &e.meta.data) {
+        (None, _) => true,
+        (Some(f), Some(d)) => &game_id_of(d) == f,
+        (Some(_), None) => false,
+    }
+}
+
+/// A "Game" picker: All games, or one game that has sessions.
+fn game_filter_box(st: &mut Studio, ui: &mut Ui, salt: &str) {
+    let mut ids: Vec<(String, String)> = Vec::new();
+    for e in &st.sessions {
+        if let Some(d) = &e.meta.data {
+            let id = game_id_of(d);
+            if !ids.iter().any(|(i, _)| i == &id) {
+                ids.push((id, game_of(d)));
+            }
+        }
+    }
+    if ids.len() < 2 && st.game_filter.is_none() {
+        return;
+    }
+    let cur = match &st.game_filter {
+        None => "All games".to_string(),
+        Some(f) => ids.iter().find(|(i, _)| i == f).map(|(_, n)| n.clone()).unwrap_or_else(|| f.clone()),
+    };
+    egui::ComboBox::from_id_salt(salt).selected_text(cur).width(170.0).show_ui(ui, |ui| {
+        if ui.selectable_label(st.game_filter.is_none(), "All games").clicked() {
+            st.game_filter = None;
+        }
+        for (id, n) in ids {
+            if ui.selectable_label(st.game_filter.as_ref() == Some(&id), n).clicked() {
+                st.game_filter = Some(id);
+            }
+        }
+    });
+}
 
 fn landing_colors() -> [egui::Color32; 7] {
     [hex(0x9dc8f7), hex(0x338ced), hex(0x1b64be), hex(0x6f7480), hex(0xa33a3a), hex(0xeb6263), hex(0xf5a3a3)]
@@ -57,7 +122,8 @@ fn header(st: &mut Studio, ui: &mut Ui) {
             match s.state.as_str() {
                 "recording" => (
                     format!(
-                        "Recording  {:02}:{:02}  ·  {}  ·  {} shots",
+                        "Recording {}  {:02}:{:02}  ·  {}  ·  {} shots",
+                        s.game,
                         s.secs / 60,
                         s.secs % 60,
                         if s.game_in_front { "game in front" } else { "game not in front" },
@@ -65,7 +131,7 @@ fn header(st: &mut Studio, ui: &mut Ui) {
                     ),
                     CRIT,
                 ),
-                "waiting" => ("Waiting for the game".to_string(), GOOD),
+                "waiting" => (if s.game.is_empty() { "Waiting for a game".to_string() } else { format!("{} in front", s.game) }, GOOD),
                 "aimtest" => ("Aim test running".to_string(), S4),
                 "check" => ("Mouse check running".to_string(), S4),
                 _ => ("Not recording".to_string(), S1),
@@ -178,7 +244,7 @@ fn session_title(e: &SessionEntry) -> String {
 }
 
 fn settings_line(d: &SessionData) -> String {
-    format!("DPI {:.0} · sens {:.2} · ADS {:.2} · {:.1} cm per 360°", d.dpi, d.sens, d.ads, d.cm360)
+    format!("{} · DPI {:.0} · sens {:.2} · ADS {:.2} · {:.1} cm per 360°", game_of(d), d.dpi, d.sens, d.ads, d.cm360)
 }
 
 // ---------------------------------------------------------------- overview
@@ -190,7 +256,7 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         card(ui, "No sessions yet", "", |ui| {
             ui.label("Play with the game in front and Aim Lens records by itself (or press Record). When you leave the game, your session shows up here.");
             ui.add_space(6.0);
-            ui.label(small("First, set your DPI, sensitivity and ADS multiplier under Settings, and run Check mouse once."));
+            ui.label(small("First, set your DPI and each game's sensitivity under Settings, and run Check mouse once."));
         });
         return;
     };
@@ -292,10 +358,11 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         });
         let m = st.try_mult;
         let head = d.shake_head_pct * m;
-        let cm180 = cm_per_360(d.dpi, d.sens * m) / 2.0;
+        let yaw = yaw_of(&d);
+        let cm180 = cm_per_360(d.dpi, d.sens * m, yaw) / 2.0;
         ui.columns(3, |c| {
             kpi(&mut c[0], "Crosshair wobble", &format!("{:.0}% of a head", head), &format!("now {:.0}%", d.shake_head_pct), Some(if head > 60.0 { CRIT } else if head > 35.0 { WARN } else { GOOD }));
-            kpi(&mut c[1], "Mouse travel for a 180° turn", &format!("{:.1} cm", cm180), &format!("now {:.1} cm", cm_per_360(d.dpi, d.sens) / 2.0), None);
+            kpi(&mut c[1], "Mouse travel for a 180° turn", &format!("{:.1} cm", cm180), &format!("now {:.1} cm", cm_per_360(d.dpi, d.sens, yaw) / 2.0), None);
             kpi(&mut c[2], "Full 360° turn", &format!("{:.1} cm", cm180 * 2.0), &format!("eDPI {:.0}", d.dpi * d.sens * m), None);
         });
         let xs: Vec<f64> = (0..=20).map(|i| d.sens * (0.5 + 0.05 * i as f64)).collect();
@@ -306,7 +373,7 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
             lines(&mut c[0], "trade1", vec![Series::new("wobble", S1, shake_pts).fill()], LineOpts {
                 height: 170.0, x_fmt: Box::new(|x| format!("{x:.2}")), y_unit: "%", vlines: vec![(sens0, MUTED), (sens0 * m, S2)], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: false,
             });
-            let travel: Vec<[f64; 2]> = xs.iter().map(|&x| [x, cm_per_360(d.dpi, x) / 2.0]).collect();
+            let travel: Vec<[f64; 2]> = xs.iter().map(|&x| [x, cm_per_360(d.dpi, x, yaw) / 2.0]).collect();
             c[1].label(small("Mouse travel for 180°, cm"));
             lines(&mut c[1], "trade2", vec![Series::new("cm for 180°", S3, travel).fill()], LineOpts {
                 height: 170.0, x_fmt: Box::new(|x| format!("{x:.2}")), y_unit: " cm", vlines: vec![(sens0, MUTED), (sens0 * m, S2)], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: false,
@@ -335,13 +402,16 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
 
 fn start_edit(st: &mut Studio, e: &SessionEntry) {
     let d = e.meta.data.clone().unwrap_or_default();
+    let game = e.meta.game.clone().unwrap_or_else(|| game_id_of(&d));
+    let g = st.cfg.game(&game).cloned().unwrap_or_else(|| st.cfg.main_game().clone());
     st.edit = Some(Edit {
         stem: e.stem.clone(),
         name: e.meta.name.clone(),
         note: e.meta.note.clone(),
+        game,
         dpi: if d.dpi > 0.0 { d.dpi } else { st.cfg.dpi },
-        sens: if d.sens > 0.0 { d.sens } else { st.cfg.sens },
-        ads: if d.ads > 0.0 { d.ads } else { st.cfg.ads },
+        sens: if d.sens > 0.0 { d.sens } else { g.sens },
+        ads: if d.ads > 0.0 { d.ads } else { g.ads },
     });
 }
 
@@ -355,34 +425,50 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 let all = st.sessions.clone();
                 st.analyse(all);
             }
+            // sessions whose settings differ from their game's current settings
+            let cfg = st.cfg.clone();
             let wrong: Vec<SessionEntry> = st
                 .sessions
                 .iter()
-                .filter(|e| e.meta.data.as_ref().map(|d| (d.sens - st.cfg.sens).abs() > 1e-6 || (d.dpi - st.cfg.dpi).abs() > 1e-6 || (d.ads - st.cfg.ads).abs() > 1e-6).unwrap_or(false))
+                .filter(|e| in_filter(st, e))
+                .filter(|e| {
+                    e.meta.data.as_ref().map(|d| match cfg.game(&game_id_of(d)) {
+                        Some(g) => (d.sens - g.sens).abs() > 1e-6 || (d.dpi - cfg.dpi).abs() > 1e-6 || (g.right_ads && (d.ads - g.ads).abs() > 1e-6),
+                        None => false,
+                    }).unwrap_or(false)
+                })
                 .cloned()
                 .collect();
             if !wrong.is_empty()
                 && ui
                     .add_enabled(st.working.is_none(), egui::Button::new(format!("Use my settings for all ({})", wrong.len())))
-                    .on_hover_text(format!("Re-analyses these sessions with DPI {}, sens {}, ADS {}. Only do this if they were all played with these settings.", st.cfg.dpi, st.cfg.sens, st.cfg.ads))
+                    .on_hover_text(format!("Re-analyses these sessions with DPI {} and each game's sensitivity and ADS from Settings. Only do this if they were played with those settings.", cfg.dpi))
                     .clicked()
             {
                 for e in &wrong {
+                    let Some(d) = &e.meta.data else { continue };
+                    let Some(g) = cfg.game(&game_id_of(d)) else { continue };
                     let mut m = store::load_meta(&e.rec);
-                    m.dpi = Some(st.cfg.dpi);
-                    m.sens = Some(st.cfg.sens);
-                    m.ads = Some(st.cfg.ads);
+                    m.dpi = Some(cfg.dpi);
+                    m.sens = Some(g.sens);
+                    m.ads = Some(g.ads);
                     store::save_meta(&e.rec, &m);
                 }
                 store::log(&st.base, "window", &format!("applied current settings to {} sessions", wrong.len()));
                 st.reload();
                 st.analyse(wrong);
             }
+            game_filter_box(st, ui, "sess_game");
         });
     });
     ui.label(small("Tick sessions to compare them. Click a row to open it."));
     ui.add_space(8.0);
 
+    let cfg_games: Vec<(String, String, (f64, f64, f64, bool))> = st.cfg.games.iter().map(|g| {
+        let (lo, hi) = g.sens_range();
+        (g.id.clone(), g.name.clone(), (lo, hi, g.yaw, g.right_ads))
+    }).collect();
+    let mut edit_yaw = COD_YAW;
     if let Some(ed) = st.edit.as_mut() {
         let mut save = false;
         let mut cancel = false;
@@ -395,17 +481,32 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 ui.label("Note");
                 ui.add(egui::TextEdit::singleline(&mut ed.note).desired_width(420.0));
                 ui.end_row();
+                ui.label("Game");
+                let gname = cfg_games.iter().find(|(i, _, _)| *i == ed.game).map(|(_, n, _)| n.clone()).unwrap_or_else(|| ed.game.clone());
+                egui::ComboBox::from_id_salt("edit_game").selected_text(gname).width(220.0).show_ui(ui, |ui| {
+                    for (id, n, _) in &cfg_games {
+                        if ui.selectable_label(&ed.game == id, n).clicked() {
+                            ed.game = id.clone();
+                        }
+                    }
+                });
+                ui.end_row();
                 ui.label("Mouse DPI");
                 ui.add(egui::Slider::new(&mut ed.dpi, 100.0..=6400.0).logarithmic(true).step_by(50.0).fixed_decimals(0));
                 ui.end_row();
+                let (lo, hi, yaw, right) = cfg_games.iter().find(|(i, _, _)| *i == ed.game).map(|(_, _, g)| *g).unwrap_or((0.5, 20.0, COD_YAW, true));
                 ui.label("Sensitivity");
-                ui.add(egui::Slider::new(&mut ed.sens, 0.5..=20.0).logarithmic(true).step_by(0.01).fixed_decimals(2));
+                let (lo, hi) = (lo.min(ed.sens), hi.max(ed.sens));
+                ui.add(egui::Slider::new(&mut ed.sens, lo..=hi).logarithmic(true).step_by(0.001).max_decimals(3));
                 ui.end_row();
-                ui.label("ADS multiplier");
-                ui.add(egui::Slider::new(&mut ed.ads, 0.1..=2.0).step_by(0.01).fixed_decimals(2));
-                ui.end_row();
+                if right {
+                    ui.label("ADS multiplier");
+                    ui.add(egui::Slider::new(&mut ed.ads, 0.05..=2.0).step_by(0.01).fixed_decimals(2));
+                    ui.end_row();
+                }
+                edit_yaw = yaw;
             });
-            ui.label(small(format!("{:.1} cm per 360° at these settings", cm_per_360(ed.dpi, ed.sens))));
+            ui.label(small(format!("{:.1} cm per 360° at these settings", cm_per_360(ed.dpi, ed.sens, edit_yaw))));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(RichText::new("Save and analyse again").color(INK)).fill(hex(0x1f3f66))).clicked() {
@@ -428,12 +529,13 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 let mut m = store::load_meta(&e.rec);
                 m.name = ed.name.trim().to_string();
                 m.note = ed.note.trim().to_string();
+                m.game = Some(ed.game.clone());
                 m.dpi = Some(ed.dpi);
                 m.sens = Some(ed.sens);
                 m.ads = Some(ed.ads);
                 m.data = None;
                 store::save_meta(&e.rec, &m);
-                store::log(&st.base, "window", &format!("session {} set to DPI {}, sens {:.2}, ADS {:.2}", e.stem, ed.dpi, ed.sens, ed.ads));
+                store::log(&st.base, "window", &format!("session {} set to {}, DPI {}, sens {:.3}, ADS {:.2}", e.stem, ed.game, ed.dpi, ed.sens, ed.ads));
                 st.reload();
                 if let Some(e2) = st.entry(&ed.stem).cloned() {
                     st.analyse(vec![e2]);
@@ -451,7 +553,8 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
     let rows: Vec<SessionEntry> = st
         .sessions
         .iter()
-        .filter(|e| q.is_empty() || e.label().to_lowercase().contains(&q) || e.meta.note.to_lowercase().contains(&q) || e.stem.contains(&q))
+        .filter(|e| in_filter(st, e))
+        .filter(|e| q.is_empty() || e.label().to_lowercase().contains(&q) || e.meta.note.to_lowercase().contains(&q) || e.stem.contains(&q) || e.meta.data.as_ref().map(|d| d.game.to_lowercase().contains(&q)).unwrap_or(false))
         .cloned()
         .collect();
     if rows.is_empty() {
@@ -459,8 +562,9 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
         return;
     }
     card(ui, "", "", |ui| {
-        egui::Grid::new("sessions").num_columns(12).striped(true).spacing(vec2(16.0, 8.0)).min_col_width(20.0).show(ui, |ui| {
-            for h in ["", "Session", "Min", "Sens", "ADS", "Past", "Short", "Close", "Wobble", "Fired moving", "Shots", ""] {
+        let recording = st.status.as_ref().filter(|s| s.state == "recording").map(|s| s.file.clone()).unwrap_or_default();
+        egui::Grid::new("sessions").num_columns(13).striped(true).spacing(vec2(16.0, 8.0)).min_col_width(20.0).show(ui, |ui| {
+            for h in ["", "Session", "Game", "Min", "Sens", "ADS", "Past", "Short", "Close", "Wobble", "Fired moving", "Shots", ""] {
                 ui.label(RichText::new(h).size(12.5).color(INK2));
             }
             ui.end_row();
@@ -479,7 +583,14 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                     st.tab = Tab::Overview;
                 }
                 match &e.meta.data {
+                    _ if !recording.is_empty() && recording == e.stem => {
+                        ui.label(RichText::new("recording now").color(CRIT).size(12.5));
+                        for _ in 0..9 {
+                            ui.label("");
+                        }
+                    }
                     Some(d) => {
+                        ui.label(RichText::new(game_of(d)).color(INK2));
                         ui.label(format!("{:.0}", d.minutes));
                         ui.label(format!("{:.2}", d.sens));
                         ui.label(format!("{:.2}", d.ads));
@@ -492,7 +603,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                     }
                     None => {
                         ui.label(small("analysing…"));
-                        for _ in 0..8 {
+                        for _ in 0..9 {
                             ui.label("");
                         }
                     }
@@ -534,7 +645,7 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
 
     ui.horizontal_wrapped(|ui| {
         for (n, c, d) in &named {
-            legend_chip(ui, &format!("{n}  (sens {:.2})", d.sens), *c);
+            legend_chip(ui, &format!("{n}  ({}, sens {:.2})", game_of(d), d.sens), *c);
             ui.add_space(10.0);
         }
     });
@@ -617,20 +728,21 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
         });
     });
     ui.add_space(10.0);
-    card(ui, "Crosshair wobble at each sensitivity", "Each line is one session's hand wobble. Where a line crosses 50%, the wobble is half a head at 30 m.", |ui| {
+    card(ui, "Crosshair wobble at each sensitivity", "Each line is one session's hand wobble. Sensitivity is shown as cm for a full 360° turn, so sessions from different games line up. Where a line crosses 50%, the wobble is half a head at 30 m.", |ui| {
         let series: Vec<Series> = named
             .iter()
             .map(|(n, col, d)| {
-                let mm_deg = 25.4 / (COD_YAW * d.dpi.max(1.0)); // mm per degree at sensitivity 1
-                let pts = (0..=24).map(|i| {
-                    let s = 1.0 + 0.25 * i as f64;
-                    [s, d.shake_mm / (mm_deg / s) / HEAD_30M_DEG * 100.0]
+                let pts = (0..=28).map(|i| {
+                    let cm = 10.0 + 2.5 * i as f64;
+                    let mm_per_deg = cm * 10.0 / 360.0;
+                    [cm, d.shake_mm / mm_per_deg / HEAD_30M_DEG * 100.0]
                 });
                 Series::new(n.clone(), *col, pts.collect())
             })
             .collect();
+        let marks: Vec<(f64, egui::Color32)> = named.iter().map(|(_, c, d)| (d.cm360, *c)).collect();
         lines(ui, "cmp_trade", series, LineOpts {
-            height: 220.0, x_fmt: Box::new(|x| format!("sens {x:.2}")), y_unit: "%", vlines: vec![], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: false,
+            height: 220.0, x_fmt: Box::new(|x| format!("{x:.0} cm/360°")), y_unit: "%", vlines: marks, y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: false,
         });
     });
 }
@@ -638,10 +750,13 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
 // ---------------------------------------------------------------- trends
 
 fn trends(st: &mut Studio, ui: &mut Ui) {
-    ui.label(h1("Trends"));
-    ui.label(small("Each point is one session, oldest on the left. Dashed lines mark a sensitivity change."));
+    ui.horizontal(|ui| {
+        ui.label(h1("Trends"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| game_filter_box(st, ui, "tr_game"));
+    });
+    ui.label(small("Each point is one session, oldest on the left. Dashed lines mark a change of sensitivity or game."));
     ui.add_space(8.0);
-    let mut ds: Vec<(String, SessionData)> = st.sessions.iter().filter_map(|e| e.meta.data.clone().map(|d| (e.label(), d))).filter(|(_, d)| d.flicks_judged > 0).collect();
+    let mut ds: Vec<(String, SessionData)> = st.sessions.iter().filter(|e| in_filter(st, e)).filter_map(|e| e.meta.data.clone().map(|d| (e.label(), d))).filter(|(_, d)| d.flicks_judged > 0).collect();
     ds.reverse();
     if ds.len() < 2 {
         card(ui, "", "", |ui| ui.label("Trends show up after two sessions."));
@@ -650,7 +765,7 @@ fn trends(st: &mut Studio, ui: &mut Ui) {
     let names: Vec<String> = ds.iter().map(|(n, _)| n.clone()).collect();
     let mut changes = Vec::new();
     for i in 1..ds.len() {
-        if (ds[i].1.sens - ds[i - 1].1.sens).abs() > 1e-6 {
+        if (ds[i].1.sens - ds[i - 1].1.sens).abs() > 1e-6 || game_id_of(&ds[i].1) != game_id_of(&ds[i - 1].1) {
             changes.push((i as f64 - 0.5, S4));
         }
     }
@@ -705,7 +820,7 @@ fn aimtests(st: &mut Studio, ui: &mut Ui) {
             }
         });
     });
-    ui.label(small("Real hits and misses. Three blind rounds: your sensitivity, 15% lower and 15% higher. Play it outside the game, on a few different days."));
+    ui.label(small(format!("Real hits and misses. Three blind rounds: your {} sensitivity, 15% lower and 15% higher. Play it outside the game, on a few different days. The main game is set under Settings.", st.cfg.main_game().name)));
     ui.add_space(8.0);
     let rows = store::read_csv(&st.base.join("aimtest_history.csv"));
     if rows.is_empty() {
@@ -732,12 +847,14 @@ fn aimtests(st: &mut Studio, ui: &mut Ui) {
     ui.add_space(10.0);
     card(ui, "All tests", "", |ui| {
         egui::Grid::new("atg").striped(true).spacing(vec2(22.0, 6.0)).show(ui, |ui| {
-            for h in ["Date", "Best sensitivity", "15% lower", "Yours", "15% higher", "Accuracy (lower / yours / higher)"] {
+            for h in ["Date", "Game", "Best sensitivity", "15% lower", "Yours", "15% higher", "Accuracy (lower / yours / higher)"] {
                 ui.label(RichText::new(h).color(INK2).size(12.5));
             }
             ui.end_row();
             for r in rows.iter().rev() {
-                for k in 0..5 {
+                ui.label(r.first().cloned().unwrap_or_default());
+                ui.label(r.get(8).cloned().filter(|g| !g.is_empty()).unwrap_or_else(|| "Call of Duty".into()));
+                for k in 1..5 {
                     ui.label(r.get(k).cloned().unwrap_or_default());
                 }
                 let acc: Vec<String> = (5..8)
@@ -816,11 +933,11 @@ fn mouse(st: &mut Studio, ui: &mut Ui) {
 
 fn settings(st: &mut Studio, ui: &mut Ui) {
     ui.label(h1("Settings"));
-    ui.label(small("Use the same values as in Black Ops 7. They're saved by themselves and used for every new recording."));
+    ui.label(small("Saved by themselves. Each recording uses the settings of the game it was played in, so use the same values as in each game."));
     ui.add_space(8.0);
     let mut changed = false;
     ui.columns(2, |c| {
-        card(&mut c[0], "Mouse and game", "", |ui| {
+        card(&mut c[0], "Mouse", "", |ui| {
             ui.spacing_mut().slider_width = 260.0;
             egui::Grid::new("set").num_columns(2).spacing(vec2(16.0, 14.0)).show(ui, |ui| {
                 ui.label("Mouse DPI");
@@ -836,56 +953,154 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
                     });
                 });
                 ui.end_row();
-                ui.label("Sensitivity (hip-fire)");
-                changed |= ui.add(egui::Slider::new(&mut st.cfg.sens, 0.5..=20.0).logarithmic(true).step_by(0.01).fixed_decimals(2)).changed();
-                ui.end_row();
-                ui.label("ADS multiplier");
-                changed |= ui.add(egui::Slider::new(&mut st.cfg.ads, 0.1..=2.0).step_by(0.01).fixed_decimals(2)).changed();
-                ui.end_row();
-                ui.label("Field of view");
-                changed |= ui.add(egui::Slider::new(&mut st.cfg.fov, 60.0..=120.0).step_by(1.0).fixed_decimals(0)).changed();
-                ui.end_row();
-                ui.label("Game window title contains");
-                changed |= ui.add(egui::TextEdit::singleline(&mut st.cfg.title).desired_width(260.0)).changed();
+                ui.label("Main game");
+                ui.vertical(|ui| {
+                    let cur = st.cfg.main_game().name.clone();
+                    let list: Vec<(String, String)> = st.cfg.games.iter().map(|g| (g.id.clone(), g.name.clone())).collect();
+                    egui::ComboBox::from_id_salt("main_game").selected_text(cur).width(240.0).show_ui(ui, |ui| {
+                        for (id, n) in list {
+                            if ui.selectable_label(st.cfg.main == id, n).clicked() {
+                                st.cfg.main = id;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.label(small("Used by the aim test, and when you press Record with no known game in front."));
+                });
                 ui.end_row();
             });
         });
-        card(&mut c[1], "What these settings mean", "", |ui| {
-            let cm = cm_per_360(st.cfg.dpi, st.cfg.sens);
-            ui.columns(2, |c2| {
-                kpi(&mut c2[0], "Full 360° turn", &format!("{:.1} cm", cm), "mouse travel", None);
-                kpi(&mut c2[1], "180° turn", &format!("{:.1} cm", cm / 2.0), "mouse travel", None);
-            });
+        card(&mut c[1], "Recording", "", |ui| {
+            changed |= switch(ui, &mut st.cfg.auto, "Record automatically whenever a game below is in front");
+            ui.add_space(4.0);
+            let mut sw = st.start_with_windows;
+            if switch(ui, &mut sw, "Start Aim Lens with Windows (in the tray, nothing opens)") {
+                if set_start_with_windows(&st.base, sw) {
+                    st.start_with_windows = sw;
+                    store::log(&st.base, "window", if sw { "start with Windows turned on" } else { "start with Windows turned off" });
+                } else {
+                    st.toast("Couldn't change the startup setting on this system.");
+                }
+            }
             ui.add_space(6.0);
-            ui.columns(2, |c2| {
-                kpi(&mut c2[0], "eDPI", &format!("{:.0}", st.cfg.dpi * st.cfg.sens), "DPI × sensitivity", None);
-                kpi(&mut c2[1], "ADS 360° turn", &format!("{:.1} cm", cm / st.cfg.ads.max(0.05)), "before scope zoom effects", None);
-            });
+            ui.label(small("A game is recognised by its window title. Browsers, Discord and File Explorer are ignored, so a video or a store page about a game doesn't start a recording."));
             ui.add_space(6.0);
-            ui.label(small(format!("One mouse count turns the view {:.4}° in hip fire.", st.cfg.sens * COD_YAW)));
+            ui.horizontal(|ui| {
+                if ui.button("Open the Aim Lens folder").clicked() {
+                    open_path(&st.base);
+                }
+                ui.label(small(format!("{}", st.base.display())));
+            });
         });
     });
     ui.add_space(10.0);
-    card(ui, "Recording", "", |ui| {
-        changed |= switch(ui, &mut st.cfg.auto, "Record automatically whenever the game is in front");
-        ui.add_space(4.0);
-        let mut sw = st.start_with_windows;
-        if switch(ui, &mut sw, "Start Aim Lens with Windows (in the tray, nothing opens)") {
-            if set_start_with_windows(&st.base, sw) {
-                st.start_with_windows = sw;
-                store::log(&st.base, "window", if sw { "start with Windows turned on" } else { "start with Windows turned off" });
-            } else {
-                st.toast("Couldn't change the startup setting on this system.");
-            }
+
+    let dpi = st.cfg.dpi;
+    let mut delete: Option<String> = None;
+    card(ui, "Games", "Switch on the games you play. Open one to set its sensitivity. Sensitivity scales differ between games; Aim Lens converts each one to degrees.", |ui| {
+        ui.spacing_mut().slider_width = 300.0;
+        let n = st.cfg.games.len();
+        for i in 0..n {
+            let open = st.open_game.as_deref() == Some(st.cfg.games[i].id.as_str());
+            let is_main = st.cfg.main == st.cfg.games[i].id;
+            egui::Frame::new().fill(if open { hex(0x1b2030) } else { egui::Color32::TRANSPARENT }).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                let g = &mut st.cfg.games[i];
+                ui.horizontal(|ui| {
+                    let name = g.name.clone();
+                    changed |= switch(ui, &mut g.enabled, &name);
+                    if is_main {
+                        pill(ui, "main game", S1);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(if open { "Close" } else { "Set up" }).clicked() {
+                            st.open_game = if open { None } else { Some(g.id.clone()) };
+                        }
+                        ui.label(small(format!("sens {}  ·  {:.1} cm / 360°", trim_num(g.sens), g.cm360(dpi))));
+                    });
+                });
+                if !open {
+                    return;
+                }
+                ui.add_space(6.0);
+                let b = g.builtin();
+                egui::Grid::new(("game", i)).num_columns(2).spacing(vec2(16.0, 12.0)).show(ui, |ui| {
+                    if b.is_none() {
+                        ui.label("Name");
+                        changed |= ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(260.0)).changed();
+                        ui.end_row();
+                    }
+                    ui.label("Window title contains");
+                    ui.vertical(|ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut g.titles).hint_text("for example: Rainbow Six").desired_width(300.0)).changed();
+                        ui.label(small("Several texts? Separate them with commas. Hover the game in the taskbar to see its title."));
+                    });
+                    ui.end_row();
+                    let (lo, hi) = g.sens_range();
+                    let (lo, hi) = (lo.min(g.sens), hi.max(g.sens));
+                    ui.label(b.map(|b| b.sens_label).unwrap_or("Sensitivity"));
+                    changed |= ui.add(egui::Slider::new(&mut g.sens, lo..=hi).logarithmic(true).step_by(0.001).max_decimals(3)).changed();
+                    ui.end_row();
+                    if b.is_none() {
+                        ui.label("cm for a full 360° turn");
+                        ui.vertical(|ui| {
+                            let mut cm = g.cm360(dpi);
+                            if ui.add(egui::DragValue::new(&mut cm).range(1.0..=300.0).speed(0.1).max_decimals(1).suffix(" cm")).changed() {
+                                g.yaw = games::yaw_from_cm(cm, dpi, g.sens);
+                                changed = true;
+                            }
+                            ui.label(small("Measure it in the game: mark a spot on the desk, move the mouse until the view turns exactly once, and measure the distance. Aim Lens works out the game's scale from it."));
+                        });
+                        ui.end_row();
+                    }
+                    ui.label("Right button aims down sights");
+                    changed |= ui.checkbox(&mut g.right_ads, "").changed();
+                    ui.end_row();
+                    if g.right_ads {
+                        ui.label(b.map(|b| b.ads_label).unwrap_or("ADS multiplier"));
+                        changed |= ui.add(egui::Slider::new(&mut g.ads, 0.05..=2.0).step_by(0.01).fixed_decimals(2)).changed();
+                        ui.end_row();
+                    }
+                    ui.label("Field of view");
+                    changed |= ui.add(egui::Slider::new(&mut g.fov, 60.0..=130.0).step_by(1.0).fixed_decimals(0)).on_hover_text("Only used by the aim test, to draw the scene like the game").changed();
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                let cm = g.cm360(dpi);
+                ui.columns(4, |c4| {
+                    kpi(&mut c4[0], "Full 360° turn", &format!("{:.1} cm", cm), "mouse travel", None);
+                    kpi(&mut c4[1], "180° turn", &format!("{:.1} cm", cm / 2.0), "mouse travel", None);
+                    kpi(&mut c4[2], "eDPI", &format!("{:.0}", dpi * g.sens), "DPI × sensitivity", None);
+                    if g.right_ads {
+                        kpi(&mut c4[3], "ADS 360° turn", &format!("{:.1} cm", cm / g.ads.max(0.05)), "before scope zoom effects", None);
+                    } else {
+                        kpi(&mut c4[3], "One count", &format!("{:.4}°", g.sens * g.yaw), "view turn per mouse count", None);
+                    }
+                });
+                if let Some(b) = b {
+                    if !b.note.is_empty() {
+                        ui.label(small(b.note));
+                    }
+                } else if ui.add(egui::Button::new(RichText::new("Remove this game").color(CRIT))).clicked() {
+                    delete = Some(g.id.clone());
+                }
+            });
+            ui.add_space(2.0);
         }
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button("Open the Aim Lens folder").clicked() {
-                open_path(&st.base);
-            }
-            ui.label(small(format!("{}", st.base.display())));
-        });
+        if ui.button("Add another game").on_hover_text("For a game not in the list, such as Rainbow Six Siege, PUBG or Battlefield").clicked() {
+            let id = st.cfg.add_custom();
+            st.open_game = Some(id);
+            changed = true;
+        }
     });
+    if let Some(id) = delete {
+        st.cfg.games.retain(|g| g.id != id);
+        if st.cfg.main == id {
+            st.cfg.main = "cod".into();
+        }
+        st.open_game = None;
+        changed = true;
+    }
     if changed {
         st.cfg_dirty_at = Some(now());
     }
@@ -916,7 +1131,8 @@ fn log(st: &mut Studio, ui: &mut Ui) {
             ui.label(small("Nothing logged yet."));
         }
         for l in lines {
-            let (time, rest) = l.split_at(l.len().min(19));
+            let cut = if l.is_char_boundary(19.min(l.len())) { 19.min(l.len()) } else { 0 };
+            let (time, rest) = l.split_at(cut);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(time).monospace().size(12.5).color(INK2));
                 let col = if rest.contains("failed") || rest.contains("could not") || rest.contains("refused") { CRIT } else { INK };

@@ -4,7 +4,9 @@
 //! the mouse or the game itself; the recorder does the listening.
 
 mod pages;
+#[allow(dead_code)]
 mod theme;
+#[allow(dead_code)]
 mod widgets;
 
 use aimlens::store::{self, Config, SessionData, SessionEntry, Status};
@@ -28,6 +30,7 @@ pub struct Edit {
     pub stem: String,
     pub name: String,
     pub note: String,
+    pub game: String,
     pub dpi: f64,
     pub sens: f64,
     pub ads: f64,
@@ -52,6 +55,10 @@ pub struct Studio {
     pub toast: Option<(String, f64)>,
     pub try_mult: f64,
     pub start_with_windows: bool,
+    /// show only this game's sessions (game id), or all
+    pub game_filter: Option<String>,
+    /// the game opened on the Settings page
+    pub open_game: Option<String>,
     pub first: bool,
     pub demo: bool,
 }
@@ -82,9 +89,12 @@ impl Studio {
             toast: None,
             try_mult: 1.0,
             start_with_windows: recorder::start_with_windows(),
+            game_filter: None,
+            open_game: None,
             first: true,
             demo,
         };
+        s.status = store::read_status(&s.base);
         s.reload();
         s.analyse_stale();
         store::log(&s.base, "window", "Aim Lens window opened");
@@ -106,12 +116,22 @@ impl Studio {
 
     /// Analyses, in the background, every session whose saved result is
     /// missing or older than this version.
+    /// The recording the recorder is writing right now, if any.
+    pub fn recording_now(&self) -> Option<String> {
+        self.status.as_ref().filter(|s| s.state == "recording" && self.recorder_alive()).map(|s| s.file.clone()).filter(|f| !f.is_empty())
+    }
+
     pub fn analyse_stale(&mut self) {
-        let todo: Vec<SessionEntry> = self.sessions.iter().filter(|e| !e.fresh()).cloned().collect();
+        let busy = self.recording_now();
+        let todo: Vec<SessionEntry> = self.sessions.iter().filter(|e| !e.fresh() && Some(&e.stem) != busy.as_ref()).cloned().collect();
         self.analyse(todo);
     }
 
-    pub fn analyse(&mut self, todo: Vec<SessionEntry>) {
+    pub fn analyse(&mut self, mut todo: Vec<SessionEntry>) {
+        // never analyse the file the recorder is still writing
+        if let Some(busy) = self.recording_now() {
+            todo.retain(|e| e.stem != busy);
+        }
         if todo.is_empty() || self.working.is_some() {
             return;
         }
@@ -178,7 +198,8 @@ impl Studio {
             if t - at > 0.6 && !ctx.input(|i| i.pointer.any_down()) {
                 self.cfg.save(&self.base);
                 self.cfg_dirty_at = None;
-                store::log(&self.base, "window", &format!("settings saved: DPI {}, sens {}, ADS {}, FOV {}", self.cfg.dpi, self.cfg.sens, self.cfg.ads, self.cfg.fov));
+                let on: Vec<String> = self.cfg.games.iter().filter(|g| g.enabled).map(|g| format!("{} {}", g.name, g.sens)).collect();
+                store::log(&self.base, "window", &format!("settings saved: DPI {}, games: {}", self.cfg.dpi, on.join(", ")));
                 self.toast("Saved. New recordings use these settings.");
             }
         }
@@ -274,21 +295,38 @@ fn make_demo_home() -> PathBuf {
     if !sess.exists() {
         let _ = std::fs::create_dir_all(&sess);
         let profiles = [
-            ("2026-12-18 21:10", 5.0, Profile::high_sens()),
-            ("2026-12-19 20:40", 5.0, Profile::trigger_happy()),
-            ("2026-12-20 22:05", 4.5, Profile::good()),
-            ("2026-12-21 21:30", 3.1, Profile::low_sens()),
-            ("2026-12-22 16:54", 3.1, Profile::good()),
+            ("2026-12-18 21:10", 5.0, Profile::high_sens(), "cod"),
+            ("2026-12-19 20:40", 5.0, Profile::trigger_happy(), "cod"),
+            ("2026-12-20 22:05", 4.5, Profile::good(), "cod"),
+            ("2026-12-21 21:30", 3.1, Profile::low_sens(), "cod"),
+            ("2026-12-22 16:54", 3.1, Profile::good(), "cod"),
+            ("2026-12-23 20:15", 0.3, Profile::high_sens(), "valorant"),
         ];
-        for (i, (date, sens, p)) in profiles.iter().enumerate() {
-            let set = Settings::new(1600.0, *sens, 100.0);
+        let cfg = {
+            let mut c = Config { dpi: 1600.0, ..Default::default() };
+            for g in c.games.iter_mut() {
+                match g.id.as_str() {
+                    "cod" => { g.sens = 3.1; g.ads = 0.55; }
+                    "valorant" => g.sens = 0.3,
+                    _ => {}
+                }
+            }
+            c
+        };
+        for (i, (date, sens, p, game)) in profiles.iter().enumerate() {
+            let gp = cfg.game(game).unwrap();
+            let mut set = Settings::new(1600.0, *sens, 100.0);
+            set.yaw = gp.yaw;
             let evs = synth::session(p, &set, 900.0, 40 + i as u64);
             let mut h = std::collections::BTreeMap::new();
             h.insert("started".to_string(), date.to_string());
             h.insert("dpi".to_string(), "1600".to_string());
             h.insert("sens".to_string(), sens.to_string());
-            h.insert("ads".to_string(), "0.55".to_string());
-            h.insert("title".to_string(), "Call of Duty".to_string());
+            h.insert("ads".to_string(), if *game == "cod" { "0.55" } else { "1" }.to_string());
+            h.insert("game".to_string(), gp.id.clone());
+            h.insert("game_name".to_string(), gp.name.clone());
+            h.insert("yaw".to_string(), gp.yaw.to_string());
+            h.insert("title".to_string(), gp.titles.clone());
             h.insert("background".to_string(), "0".to_string());
             let stem = format!("aim-{}", date.replace(' ', "_").replace(':', "-"));
             if let Ok(mut w) = aimlens::rec::Writer::create(&sess.join(format!("{stem}.aimrec")), &h) {
@@ -298,7 +336,6 @@ fn make_demo_home() -> PathBuf {
                 let _ = w.finish();
             }
         }
-        let cfg = Config { dpi: 1600.0, sens: 3.1, ads: 0.55, fov: 100.0, ..Default::default() };
         cfg.save(&home);
         store::write_mouse_check(&home, 1000.0, 99.2, 0.0, 0, "2026-12-22 17:20");
         store::append_csv(&home.join("aimtest_history.csv"), &["2026-12-21 18:00".into(), "4.25".into(), "2.10".into(), "1.95".into(), "1.70".into(), "0.85:25:3:520:12".into(), "1.00:25:5:540:20".into(), "1.15:25:8:560:31".into()]);
@@ -403,15 +440,22 @@ mod recorder {
         false
     }
 
+    /// Dark title bar on this program's own windows (not whatever window
+    /// happens to be in front while it starts).
     #[cfg(windows)]
     pub fn dark_title_bar() {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        let h = unsafe { GetForegroundWindow() };
-        if !h.is_null() {
-            let on: i32 = 1;
-            unsafe { DwmSetWindowAttribute(h, 20, &on as *const i32 as *const _, 4) };
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible};
+        unsafe extern "system" fn each(h: HWND, _: LPARAM) -> BOOL {
+            if IsWindowVisible(h) != 0 {
+                let on: i32 = 1;
+                DwmSetWindowAttribute(h, 20, &on as *const i32 as *const _, 4);
+            }
+            1
         }
+        unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
     }
 
     pub fn open(p: &Path) {

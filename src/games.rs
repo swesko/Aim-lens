@@ -1,0 +1,189 @@
+//! The games Aim Lens knows: how each one turns mouse counts into degrees,
+//! and how to recognise its window. The window is recognised by its title
+//! and class name only, which any program can read; Aim Lens never opens the
+//! game's process.
+
+/// One built-in game.
+pub struct BuiltIn {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Text the game's window title contains (any of them, case ignored).
+    pub titles: &'static [&'static str],
+    /// Degrees the view turns per mouse count at sensitivity 1.
+    pub yaw: f64,
+    pub sens_label: &'static str,
+    pub sens_min: f64,
+    pub sens_max: f64,
+    pub sens_default: f64,
+    /// Does holding the right button aim down sights by default?
+    pub right_ads: bool,
+    pub ads_label: &'static str,
+    pub fov_default: f64,
+    pub note: &'static str,
+}
+
+/// Yaw values: Call of Duty and Overwatch 2 0.0066, Valorant 0.07, CS2 and
+/// Apex 0.022, Marvel Rivals 0.0175, Fortnite 0.005555 per % of X-axis
+/// sensitivity. These are the values the common sensitivity converters use.
+pub const BUILT_IN: &[BuiltIn] = &[
+    BuiltIn {
+        id: "cod",
+        name: "Call of Duty",
+        titles: &["Call of Duty"],
+        yaw: 0.0066,
+        sens_label: "Mouse sensitivity",
+        sens_min: 0.5,
+        sens_max: 20.0,
+        sens_default: 6.0,
+        right_ads: true,
+        ads_label: "ADS sensitivity multiplier",
+        fov_default: 100.0,
+        note: "Black Ops 7, Black Ops 6, Warzone and Modern Warfare all use the same scale.",
+    },
+    BuiltIn {
+        id: "valorant",
+        name: "Valorant",
+        titles: &["VALORANT"],
+        yaw: 0.07,
+        sens_label: "Sensitivity",
+        sens_min: 0.05,
+        sens_max: 5.0,
+        sens_default: 0.4,
+        right_ads: true,
+        ads_label: "Scoped sensitivity multiplier",
+        fov_default: 103.0,
+        note: "Right button is aim down sights or scope for most guns.",
+    },
+    BuiltIn {
+        id: "cs2",
+        name: "Counter-Strike 2",
+        titles: &["Counter-Strike 2"],
+        yaw: 0.022,
+        sens_label: "Sensitivity",
+        sens_min: 0.1,
+        sens_max: 10.0,
+        sens_default: 1.25,
+        right_ads: false,
+        ads_label: "Zoom sensitivity ratio",
+        fov_default: 106.0,
+        note: "Right button is a scope only on some guns, so it isn't treated as aiming down sights.",
+    },
+    BuiltIn {
+        id: "apex",
+        name: "Apex Legends",
+        titles: &["Apex Legends"],
+        yaw: 0.022,
+        sens_label: "Mouse sensitivity",
+        sens_min: 0.1,
+        sens_max: 10.0,
+        sens_default: 2.0,
+        right_ads: true,
+        ads_label: "ADS multiplier (1x scope)",
+        fov_default: 106.0,
+        note: "",
+    },
+    BuiltIn {
+        id: "overwatch",
+        name: "Overwatch 2",
+        titles: &["Overwatch"],
+        yaw: 0.0066,
+        sens_label: "Sensitivity",
+        sens_min: 1.0,
+        sens_max: 100.0,
+        sens_default: 15.0,
+        right_ads: false,
+        ads_label: "Relative aim sensitivity while zoomed (as a fraction)",
+        fov_default: 103.0,
+        note: "Right button is a hero ability for most heroes.",
+    },
+    BuiltIn {
+        id: "fortnite",
+        name: "Fortnite",
+        titles: &["Fortnite"],
+        yaw: 0.005555,
+        sens_label: "X-axis sensitivity (%)",
+        sens_min: 0.5,
+        sens_max: 50.0,
+        sens_default: 6.5,
+        right_ads: true,
+        ads_label: "Targeting sensitivity (as a fraction: 45% = 0.45)",
+        fov_default: 103.0,
+        note: "Type the X-axis value as a percentage: 6.5 for 6.5%.",
+    },
+    BuiltIn {
+        id: "marvel",
+        name: "Marvel Rivals",
+        titles: &["Marvel Rivals", "Marvel-Win64"],
+        yaw: 0.0175,
+        sens_label: "Mouse sensitivity",
+        sens_min: 0.1,
+        sens_max: 20.0,
+        sens_default: 2.0,
+        right_ads: false,
+        ads_label: "Zoom multiplier",
+        fov_default: 103.0,
+        note: "Right button is a hero ability for most heroes.",
+    },
+];
+
+pub fn builtin(id: &str) -> Option<&'static BuiltIn> {
+    BUILT_IN.iter().find(|g| g.id == id)
+}
+
+/// Window classes that are never a game, even when the title names one:
+/// web browsers and apps built on them (Discord, Battle.net, Spotify),
+/// Firefox and File Explorer. A Steam store page or a YouTube video about
+/// Call of Duty must not start a recording.
+const NOT_GAME_CLASSES: &[&str] = &["Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "MozillaWindowClass", "CabinetWClass", "ExploreWClass", "OperaWindowClass"];
+
+/// Window title endings of browsers and video or chat apps.
+const NOT_GAME_TITLE_ENDS: &[&str] = &["google chrome", "mozilla firefox", "microsoft edge", "brave", "opera", "vivaldi", "youtube", "twitch", "discord", "reddit"];
+
+/// Is this foreground window something that is never a game?
+pub fn never_a_game(title: &str, class: &str) -> bool {
+    if title.starts_with("Aim Lens") {
+        return true;
+    }
+    if NOT_GAME_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c)) {
+        return true;
+    }
+    let t = title.trim().to_lowercase();
+    NOT_GAME_TITLE_ENDS.iter().any(|e| t.ends_with(e))
+}
+
+/// Does a window title match a comma-separated list of title texts?
+pub fn title_matches(title: &str, list: &str) -> bool {
+    let t = title.to_lowercase();
+    list.split(',').map(|s| s.trim().to_lowercase()).any(|s| !s.is_empty() && t.contains(&s))
+}
+
+/// cm of mouse travel for a full 360° turn.
+pub fn cm_per_360(dpi: f64, sens: f64, yaw: f64) -> f64 {
+    360.0 / (sens * yaw * dpi.max(1.0)).max(1e-9) * 2.54
+}
+
+/// The yaw that gives a measured cm/360 at a sensitivity and DPI.
+pub fn yaw_from_cm(cm: f64, dpi: f64, sens: f64) -> f64 {
+    360.0 * 2.54 / (cm.max(0.1) * sens.max(1e-6) * dpi.max(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn matching() {
+        assert!(title_matches("Call of Duty® HQ", "Call of Duty"));
+        assert!(title_matches("VALORANT  ", "valorant"));
+        assert!(title_matches("Marvel Rivals", "Marvel Rivals, Marvel-Win64"));
+        assert!(!title_matches("Notepad", " , "));
+        assert!(never_a_game("Call of Duty: Black Ops 7 - Steam - Google Chrome", "Chrome_WidgetWin_1"));
+        assert!(never_a_game("Call of Duty - YouTube", "SomethingElse"));
+        assert!(!never_a_game("Call of Duty® HQ", "SomeGameClass"));
+        assert!(never_a_game("Aim Lens", ""));
+        // CoD at 1600 DPI and 3.10: 27.9 cm; Valorant 800 DPI 0.4: 40.8 cm
+        assert!((cm_per_360(1600.0, 3.1, 0.0066) - 27.93).abs() < 0.05);
+        assert!((cm_per_360(800.0, 0.4, 0.07) - 40.82).abs() < 0.05);
+        let y = yaw_from_cm(30.0, 800.0, 1.0);
+        assert!((cm_per_360(800.0, 1.0, y) - 30.0).abs() < 1e-9);
+    }
+}

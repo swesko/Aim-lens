@@ -162,14 +162,14 @@ fn pct(n: u64, total: u64) -> f64 {
     }
 }
 
-pub fn session_html(sm: &Summary, set: &Settings, title: &str, started: &str, device: &str, history: &[Vec<String>], demo: bool) -> String {
+pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, started: &str, device: &str, history: &[Vec<String>], demo: bool) -> String {
     let mut h = String::new();
     h += &format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{CSS}</style></head><body><main>", esc(title));
     h += &format!("<h1>{}</h1>", esc(title));
     let mins = sm.duration_s / 60.0;
     h += &format!(
-        "<p class=\"sub\">{} · {:.0} min recorded, {:.0} min of aiming · DPI {:.0}, sensitivity {:.2} (about {:.1} cm for a full 360° turn){}</p>",
-        esc(started), mins, sm.aim_time_s / 60.0, set.dpi, set.sens, set.cm_per_360(),
+        "<p class=\"sub\">{} · {} · {:.0} min recorded, {:.0} min of aiming · DPI {:.0}, sensitivity {:.2} (about {:.1} cm for a full 360° turn){}</p>",
+        esc(game), esc(started), mins, sm.aim_time_s / 60.0, set.dpi, set.sens, set.cm_per_360(),
         if device.is_empty() { String::new() } else { format!(" · mouse: {}", esc(device)) }
     );
     if demo {
@@ -322,7 +322,9 @@ pub fn session_html(sm: &Summary, set: &Settings, title: &str, started: &str, de
     }
 
     h += r#"<h2>How Aim Lens works</h2><div class="card"><p class="explain">It only listens to your mouse through the standard Windows input that any program can use (Raw Input), and checks the title of the window in front. It never opens, reads or changes the game, draws nothing over it, and sends no input. That is why it can't see hits: every "miss" here is an estimate from how your mouse moved around each click. For true hit counts, use the Aim test in Aim Lens.</p>
-<p class="note">Turn angles use the Call of Duty sensitivity scale (0.0066° per count at sensitivity 1). Thresholds such as "35% past" are starting points from aiming research and common coaching advice, not hard rules.</p></div>"#;
+<p class="note">Turn angles use the "#;
+    h += &format!("{} sensitivity scale ({}° per count at sensitivity 1).", esc(game), set.yaw);
+    h += r#" Thresholds such as "35% past" are starting points from aiming research and common coaching advice, not hard rules.</p></div>"#;
     h += "</main></body></html>";
     h
 }
@@ -340,11 +342,11 @@ pub fn history_row(sm: &Summary, set: &Settings, date: &str) -> Vec<String> {
     ]
 }
 
-pub fn aimtest_html(rows: &[AimTestRow], set: &Settings, started: &str, best: usize, history: &[Vec<String>]) -> String {
+pub fn aimtest_html(rows: &[AimTestRow], set: &Settings, game: &str, started: &str, best: usize, history: &[Vec<String>]) -> String {
     let mut h = String::new();
     h += &format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Aim test</title><style>{CSS}</style></head><body><main>");
     h += "<h1>Aim test results</h1>";
-    h += &format!("<p class=\"sub\">{} · your sensitivity {:.2} at {:.0} DPI · three rounds, the sensitivity changed each round without telling you which</p>", esc(started), set.sens, set.dpi);
+    h += &format!("<p class=\"sub\">{} · {} · your sensitivity {:.2} at {:.0} DPI · three rounds, the sensitivity changed each round without telling you which</p>", esc(started), esc(game), set.sens, set.dpi);
     let b = &rows[best];
     let verdict = if (b.mult - 1.0).abs() < 0.01 {
         "Your current sensitivity scored best. Nothing to change based on this test.".to_string()
@@ -381,7 +383,8 @@ pub fn aimtest_html(rows: &[AimTestRow], set: &Settings, started: &str, best: us
         }
         h += "</table><p class=\"note\">Scores per setting are hits per second.</p></div>";
     }
-    h += "<div class=\"card\"><p class=\"note\">The test turns the view the same way Call of Duty does for your sensitivity and field of view, but it is a flat, simple scene, so it won't feel exactly like the game. What matters is how the three settings compare with each other.</p></div>";
+    h += &format!("<div class=\"card\"><p class=\"note\">The test turns the view the same way {} does for your sensitivity and field of view,", esc(game));
+    h += " but it is a flat, simple scene, so it won't feel exactly like the game. What matters is how the three settings compare with each other.</p></div>";
     h += "</main></body></html>";
     h
 }

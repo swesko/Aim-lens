@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod files;
+pub mod games;
 pub mod rec;
 pub mod report;
 pub mod store;

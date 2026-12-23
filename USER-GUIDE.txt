@@ -1,30 +1,43 @@
-Aim Lens 2.0
+Aim Lens 2.1
 ============
 
 Two files that go in the same folder:
 
   AimLens.exe        the recorder (0.8 MB). Lives in the tray, listens to the
-                     mouse only while the game is in front. About 2-4 MB of RAM
+                     mouse only while a game is in front. About 2-4 MB of RAM
                      and next to no CPU. Keep it running.
   AimLensStudio.exe  the window (6 MB): sessions, comparisons, trends, aim tests,
                      mouse checks, settings and the log. Open it when you want to
                      look at your aim, close it while you play.
 
-Upgrading from 1.0 or 1.1
+What's new in 2.1
+-----------------
+- Other games. Call of Duty, Valorant, Counter-Strike 2, Apex Legends,
+  Overwatch 2, Fortnite and Marvel Rivals are built in, each with its own
+  sensitivity scale. "Add another game" covers any other shooter: give its
+  window title and the cm your mouse travels for a full 360 degree turn.
+- Each game keeps its own sensitivity, ADS multiplier and field of view. The
+  recorder sees which game is in front and records with that game's settings.
+- Sessions and Trends can show one game or all games. The Compare page puts
+  sensitivity in cm per 360 degrees, so sessions from different games line up.
+- Bug fixes: a browser tab, Discord or a store page about a game no longer
+  starts a recording; the tray icon comes back if Explorer restarts; a
+  recording is saved properly when Windows shuts down; the window no longer
+  analyses a recording that is still being written; the settings file can't be
+  read half-written; the dark title bar is put on the right window.
+
+Upgrading from 1.x or 2.0
 -------------------------
 1. Right-click the old Aim Lens icon in the tray (bottom right, next to the clock;
    you may need the small arrow) and choose Quit.
 2. Put both new files in your Aim Lens folder (Documents\claude\aimlens), replacing
-   the old AimLens.exe. Your sessions, reports and settings stay.
+   the old ones. Your sessions, reports and settings stay. Your old sensitivity
+   and ADS multiplier become the Call of Duty settings.
 3. Double-click AimLensStudio.exe. It starts the recorder for you.
-4. Go to Settings and set Mouse DPI 1600, Sensitivity 3.10, ADS multiplier 0.55,
-   Field of view as in the game.
-5. Your two sessions from Dec 22 were recorded with sensitivity 5.00. On the
-   Sessions page, click "Use my settings for all" to analyse them again with
-   3.10 and 0.55 (only do this if they were all played with those settings).
-   Or fix one session with its Edit button.
-6. Click Check mouse once and move the mouse in big, fast circles for about
-   4 seconds.
+4. Go to Settings: check the Mouse DPI, then under Games switch off the games you
+   don't play and click "Set up" on the ones you do to enter their sensitivity.
+5. Click Check mouse once and move the mouse in big, fast circles for about
+   4 seconds, if you haven't yet.
 
 Windows may say "Windows protected your PC" the first time for each file: click
 "More info", then "Run anyway". The files aren't signed.
@@ -34,22 +47,26 @@ The window, page by page
 Overview    the newest session (or any other): the short answer, the numbers that
             matter, charts, and a "Try a different sensitivity" slider that shows
             what a change would do to crosshair wobble and arm travel.
-Sessions    every recording. Tick sessions to compare them, rename them, add a note
-            ("new mouse pad"), fix their settings, or delete them.
+Sessions    every recording, with its game. Tick sessions to compare them, rename
+            them, add a note ("new mouse pad"), fix their game or settings, or
+            delete them. The game box at the top shows one game or all.
 Compare     up to 6 sessions overlaid: where flicks first stop, time to settle,
             what the crosshair was doing when you fired, the session over time,
             and a side-by-side table with the better value in green.
-Trends      every session in order, with sensitivity changes marked.
-Aim tests   real hits and misses at your sensitivity, 15% lower and 15% higher.
+Trends      every session in order, with sensitivity and game changes marked.
+Aim tests   real hits and misses at your main game's sensitivity, 15% lower and
+            15% higher.
 Mouse       the real report rate of your mouse (Check mouse) and past checks.
-Settings    sliders for DPI, sensitivity, ADS multiplier and FOV, the game window
-            title, auto-record, and "Start Aim Lens with Windows".
+Settings    mouse DPI, the main game, auto-record, "Start Aim Lens with Windows",
+            and the games list: for each game a switch, its sensitivity, ADS
+            multiplier, field of view and window title. "Add another game" for
+            any shooter that isn't in the list.
 Log         what the recorder and the window did, with a filter.
 
 Everyday use
 ------------
 - Keep the recorder in the tray (or turn on "Start Aim Lens with Windows").
-- Just play. Recording starts when the game window is in front and stops 90 seconds
+- Just play. Recording starts when a game you switched on is in front and stops 90 seconds
   after you leave the game. A Windows notification says when the session is ready;
   click it, or the tray icon, to open the window.
 - Play 15 minutes or more per session. Change one thing at a time and give a new
@@ -58,11 +75,13 @@ Everyday use
 Anti-cheat
 ----------
 The recorder reads mouse movement and clicks through Windows Raw Input (the
-standard input any program can use) and checks the title of the window in front.
+standard input any program can use) and checks the title and class name of the
+window in front.
 It never opens or reads the game, injects nothing, draws nothing over the game,
 installs no hooks or drivers, sends no input and needs no administrator rights.
-The window reads only Aim Lens's own files. Only Activision can say for certain
-what its anti-cheat accepts. Don't run the Aim test or Check mouse while the game
+The window reads only Aim Lens's own files. Only each game's maker can say for
+certain what its anti-cheat accepts. Valorant's Vanguard is the strictest; Aim
+Lens does nothing it should object to, but it hasn't been tried with it. Don't run the Aim test or Check mouse while the game
 is open.
 
 What it can't do
@@ -83,5 +102,5 @@ sessions\*.aimrec           recordings; *.json next to them = saved results, nam
 reports\*.html              printable reports (the Full report button)
 mousecheck.txt, mousecheck_history.csv, aimtest_history.csv, status.json
 
-Source code: aim-lens-2.0-source.zip. Build with Rust: cargo build --release
+Source code: aim-lens-2.1-source.zip, and the Aim-lens repository on GitHub. Build with Rust: cargo build --release
 (Windows target: x86_64-pc-windows-gnu or msvc).

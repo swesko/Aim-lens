@@ -5,8 +5,9 @@
 //! Anti-cheat notes, by design:
 //! - mouse data comes only from RegisterRawInputDevices/GetRawInputData, the
 //!   standard Windows input API that any program may use;
-//! - the game is recognised by the title of the window in front
-//!   (GetForegroundWindow + GetWindowTextW). No process handle is opened;
+//! - the game is recognised by the title and class name of the window in
+//!   front (GetForegroundWindow + GetWindowTextW + GetClassNameW). No process
+//!   handle is opened;
 //! - nothing is injected, no game memory is read, nothing is drawn over the
 //!   game, no input is sent, no hooks are installed.
 
@@ -15,7 +16,8 @@
 use crate::analysis::{self, Settings};
 use crate::rec::{self, Ev};
 use crate::report;
-use crate::store::{self, Config, Status};
+use crate::games;
+use crate::store::{self, Config, GameProfile, Status};
 use crate::synth::Rng;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -158,6 +160,7 @@ fn fmt(v: f64) -> String {
 struct Session {
     writer: rec::Writer,
     path: PathBuf,
+    game: GameProfile,
     start_qpc: i64,
     auto: bool,
     last_game_tick: u64,
@@ -183,6 +186,10 @@ struct App {
     last_status: String,
     test: Option<Box<AimTest>>,
     check: Option<Box<MouseCheck>>,
+    /// the known game whose window is in front, if any
+    game_in_front: Option<GameProfile>,
+    /// message Explorer sends when the taskbar comes back after a restart
+    taskbar_msg: u32,
 }
 
 static mut APP: *mut App = null_mut();
@@ -225,6 +232,11 @@ fn start_session(auto: bool) {
         return;
     }
     a.cfg = Config::load(&a.base);
+    // the game in front, or for a recording started by hand, the main game
+    let game = match a.game_in_front.as_ref().and_then(|g| a.cfg.game(&g.id)) {
+        Some(g) => g.clone(),
+        None => a.cfg.main_game().clone(),
+    };
     let dir = store::sessions_dir(&a.base);
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("aim-{}.aimrec", now_label(true)));
@@ -232,11 +244,14 @@ fn start_session(auto: bool) {
     hdr.insert("app".to_string(), format!("Aim Lens {}", env!("CARGO_PKG_VERSION")));
     hdr.insert("started".to_string(), now_label(false));
     hdr.insert("dpi".to_string(), fmt(a.cfg.dpi));
-    hdr.insert("sens".to_string(), fmt(a.cfg.sens));
-    hdr.insert("ads".to_string(), fmt(a.cfg.ads));
-    hdr.insert("fov".to_string(), fmt(a.cfg.fov));
-    hdr.insert("yaw".to_string(), analysis::COD_YAW.to_string());
-    hdr.insert("title".to_string(), a.cfg.title.clone());
+    hdr.insert("game".to_string(), game.id.clone());
+    hdr.insert("game_name".to_string(), game.name.clone());
+    hdr.insert("sens".to_string(), fmt(game.sens));
+    hdr.insert("ads".to_string(), fmt(game.ads));
+    hdr.insert("fov".to_string(), fmt(game.fov));
+    hdr.insert("yaw".to_string(), game.yaw.to_string());
+    hdr.insert("right_ads".to_string(), if game.right_ads { "1" } else { "0" }.to_string());
+    hdr.insert("title".to_string(), game.titles.clone());
     hdr.insert("background".to_string(), "1".to_string());
     let writer = match rec::Writer::create(&path, &hdr) {
         Ok(w) => w,
@@ -254,11 +269,12 @@ fn start_session(auto: bool) {
         return;
     }
     log(&format!(
-        "recording started ({}), DPI {}, sens {}, ADS {}",
+        "recording started: {} ({}), DPI {}, sens {}, ADS {}",
+        game.name,
         if auto { "game came to the front" } else { "started by hand" },
-        fmt(a.cfg.dpi), fmt(a.cfg.sens), fmt(a.cfg.ads)
+        fmt(a.cfg.dpi), fmt(game.sens), fmt(game.ads)
     ));
-    a.session = Some(Session { writer, path, start_qpc: qpc(), auto, last_game_tick: a.tick, clicks: 0, moves_since_tick: 0, rate: 0, started_tick: a.tick });
+    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, clicks: 0, moves_since_tick: 0, rate: 0, started_tick: a.tick });
     write_status(true);
 }
 
@@ -289,12 +305,29 @@ fn stop_session() {
     write_status(true);
 }
 
+/// Windows is shutting down or signing out: save the file without analysing
+/// it (the window analyses it next time it opens).
+fn end_session_quick() {
+    let a = app();
+    let Some(sess) = a.session.take() else { return };
+    unregister_mouse();
+    let count = sess.writer.count;
+    let _ = sess.writer.finish();
+    if count < 500 {
+        let _ = std::fs::remove_file(&sess.path);
+    }
+    log("Windows is shutting down: recording saved, it will be analysed when the window opens");
+}
+
 fn write_status(force: bool) {
     let a = app();
     let game = a.cur_flags & rec::FOCUS != 0;
     let mut st = Status { game_in_front: game, updated_unix: store::unix_now(), ..Default::default() };
+    st.game = a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default();
     if let Some(sess) = &a.session {
         st.state = "recording".into();
+        st.game = sess.game.name.clone();
+        st.file = sess.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         st.secs = (a.tick - sess.started_tick) / 4;
         st.reports_per_s = sess.rate;
         st.shots = sess.clicks;
@@ -309,7 +342,7 @@ fn write_status(force: bool) {
     } else {
         st.state = "idle".into();
     }
-    let key = format!("{}{}{}", st.state, st.game_in_front, st.secs);
+    let key = format!("{}{}{}{}", st.state, st.game_in_front, st.secs, st.game);
     if force || key != a.last_status || a.tick % 8 == 0 {
         a.last_status = key;
         store::write_status(&a.base, &st);
@@ -323,20 +356,30 @@ fn on_timer() {
     if a.tick % 8 == 0 && a.session.is_none() {
         a.cfg = Config::load(&a.base);
     }
-    // what is in front? (window title only, no access to the game process)
+    // what is in front? (window title and class only, no access to the game process)
     let fg = unsafe { GetForegroundWindow() };
     let mut title = String::new();
+    let mut class = String::new();
     if !fg.is_null() {
         let mut buf = [0u16; 256];
         let n = unsafe { GetWindowTextW(fg, buf.as_mut_ptr(), 256) };
         title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let mut cb = [0u16; 128];
+        let n = unsafe { GetClassNameW(fg, cb.as_mut_ptr(), 128) };
+        class = String::from_utf16_lossy(&cb[..n.max(0) as usize]);
     }
-    let filter = a.cfg.title.trim().to_lowercase();
-    let is_game = !filter.is_empty() && title.to_lowercase().contains(&filter) && !title.starts_with("Aim Lens");
+    a.game_in_front = a.cfg.match_window(&title, &class).cloned();
+    // while recording, "in front" means the game being recorded is in front
+    let is_game = match &a.session {
+        Some(sess) => {
+            sess.game.titles.trim().is_empty() || (!games::never_a_game(&title, &class) && games::title_matches(&title, &sess.game.titles))
+        }
+        None => a.game_in_front.is_some(),
+    };
     let mut ci: CURSORINFO = unsafe { std::mem::zeroed() };
     ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
     let visible = unsafe { GetCursorInfo(&mut ci) } != 0 && (ci.flags & CURSOR_SHOWING) != 0;
-    a.cur_flags = (if is_game || filter.is_empty() { rec::FOCUS } else { 0 }) | (if visible { rec::CURSOR_VISIBLE } else { 0 });
+    a.cur_flags = (if is_game { rec::FOCUS } else { 0 }) | (if visible { rec::CURSOR_VISIBLE } else { 0 });
 
     if a.test.is_none() && a.check.is_none() {
         if is_game {
@@ -480,7 +523,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if APP.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    if msg != 0 && msg == app().taskbar_msg {
+        // Explorer restarted: the tray icon has to be added again
+        tray(true);
+        return 0;
+    }
     match msg {
+        WM_QUERYENDSESSION => return 1,
+        WM_ENDSESSION => {
+            if wp != 0 {
+                end_session_quick();
+                store::write_status(&app().base, &Status { state: "off".into(), updated_unix: store::unix_now(), ..Default::default() });
+            }
+            return 0;
+        }
         WM_INPUT => {
             on_raw(lp);
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -547,6 +603,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         let a = Box::new(App {
             hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
             qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, check: None,
+            game_in_front: None, taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
         });
         APP = Box::into_raw(a);
         let cls = wide("AimLensMain");
@@ -608,6 +665,7 @@ struct Round {
 
 struct AimTest {
     hwnd: HWND,
+    game: String,
     w: i32,
     h: i32,
     ppd: f64,
@@ -656,7 +714,8 @@ fn start_test() {
     }
     let cfg = Config::load(&a.base);
     a.cfg = cfg.clone();
-    log("aim test started");
+    let game = cfg.main_game().clone();
+    log(&format!("aim test started ({}, sens {})", game.name, fmt(game.sens)));
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let mut rng = Rng::new(qpc() as u64);
     let mut mults = vec![0.85, 1.0, 1.15];
@@ -666,7 +725,7 @@ fn start_test() {
     }
     let rounds = mults.iter().map(|&m| Round { mult: m, hits: 0, misses: 0, times: Vec::new(), evs: Vec::new() }).collect();
     let t = Box::new(AimTest {
-        hwnd: null_mut(), w, h, ppd: w as f64 / cfg.fov, set: cfg.settings(), state: TState::Intro, rounds, cur: 0,
+        hwnd: null_mut(), w, h, ppd: w as f64 / game.fov.clamp(40.0, 150.0), set: game.settings(cfg.dpi), game: game.name.clone(), state: TState::Intro, rounds, cur: 0,
         yaw: 0.0, pitch: 0.0, target: (0.0, 0.0), spawn_qpc: 0, start_qpc: qpc(), n_target: 0, rng, last_paint: 0,
         font: make_font(13.0, false, a.scale), font_big: make_font(24.0, true, a.scale), results: Vec::new(), best: 0, flash: 0,
     });
@@ -798,8 +857,9 @@ fn close_test() {
         for r in &t.results {
             row.push(format!("{:.2}:{}:{}:{:.0}:{:.0}", r.mult, r.hits, r.misses, r.avg_ms, r.over_pct));
         }
+        row.push(t.game.clone());
         store::append_csv(&hp, &row);
-        let html = report::aimtest_html(&t.results, &t.set, &now_label(false), t.best, &store::read_csv(&hp));
+        let html = report::aimtest_html(&t.results, &t.set, &t.game, &now_label(false), t.best, &store::read_csv(&hp));
         let dir = a.base.join("reports");
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join(format!("aimtest-{}.html", now_label(true)));

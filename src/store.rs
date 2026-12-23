@@ -3,68 +3,215 @@
 //! Shared by the tray recorder and Aim Lens Studio.
 
 use crate::analysis::{self, Level, Settings, Summary, COD_YAW, HEAD_30M_DEG};
+use crate::games;
+pub use crate::games::cm_per_360;
 use crate::rec;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the analysis changes, so cached results are rebuilt.
-pub const ANALYSIS_VERSION: u32 = 3;
+pub const ANALYSIS_VERSION: u32 = 4;
 
 // ---------------------------------------------------------------- settings
+
+/// One game's settings: how it turns the mouse into degrees, the player's
+/// sensitivity in it, and how to recognise its window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameProfile {
+    /// "cod", "valorant"… for built-in games, "custom1"… for added ones
+    pub id: String,
+    pub name: String,
+    /// text the window title contains, comma-separated
+    pub titles: String,
+    /// degrees per mouse count at sensitivity 1
+    pub yaw: f64,
+    pub sens: f64,
+    pub ads: f64,
+    pub fov: f64,
+    /// holding the right button aims down sights
+    pub right_ads: bool,
+    /// recognised automatically
+    pub enabled: bool,
+}
+
+impl GameProfile {
+    pub fn from_builtin(g: &games::BuiltIn) -> GameProfile {
+        GameProfile {
+            id: g.id.to_string(),
+            name: g.name.to_string(),
+            titles: g.titles.join(", "),
+            yaw: g.yaw,
+            sens: g.sens_default,
+            ads: 1.0,
+            fov: g.fov_default,
+            right_ads: g.right_ads,
+            enabled: true,
+        }
+    }
+    pub fn builtin(&self) -> Option<&'static games::BuiltIn> {
+        games::builtin(&self.id)
+    }
+    pub fn is_custom(&self) -> bool {
+        self.builtin().is_none()
+    }
+    pub fn cm360(&self, dpi: f64) -> f64 {
+        games::cm_per_360(dpi, self.sens, self.yaw)
+    }
+    pub fn settings(&self, dpi: f64) -> Settings {
+        let mut s = Settings::new(dpi, self.sens, self.fov);
+        s.yaw = self.yaw;
+        s.ads = if self.right_ads { self.ads } else { 1.0 };
+        s.right_ads = self.right_ads;
+        s
+    }
+    /// (min, max) for the sensitivity slider
+    pub fn sens_range(&self) -> (f64, f64) {
+        match self.builtin() {
+            Some(b) => (b.sens_min, b.sens_max),
+            None => (0.01, 100.0),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub dpi: f64,
-    pub sens: f64,
-    pub ads: f64,
-    pub fov: f64,
-    pub title: String,
     pub auto: bool,
+    /// the game used for recordings started by hand and for the aim test
+    pub main: String,
+    pub games: Vec<GameProfile>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { dpi: 800.0, sens: 6.0, ads: 1.0, fov: 100.0, title: "Call of Duty".into(), auto: true }
+        Config { dpi: 800.0, auto: true, main: "cod".into(), games: games::BUILT_IN.iter().map(GameProfile::from_builtin).collect() }
     }
+}
+
+fn parse_bool(v: &str) -> bool {
+    matches!(v.trim(), "1" | "true" | "yes" | "on")
 }
 
 impl Config {
     pub fn load(base: &Path) -> Config {
+        match std::fs::read_to_string(base.join("aimlens.ini")) {
+            Ok(s) => Config::parse(&s),
+            Err(_) => Config::default(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Config {
         let mut c = Config::default();
-        if let Ok(s) = std::fs::read_to_string(base.join("aimlens.ini")) {
-            for line in s.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    let v = v.trim();
-                    match k.trim() {
-                        "dpi" => c.dpi = v.parse().unwrap_or(c.dpi),
-                        "sens" => c.sens = v.parse().unwrap_or(c.sens),
-                        "ads" => c.ads = v.parse().unwrap_or(c.ads),
-                        "fov" => c.fov = v.parse().unwrap_or(c.fov),
-                        "title" => c.title = v.to_string(),
-                        "auto" => c.auto = v == "1",
+        for line in s.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            // settings from Aim Lens 1.x and 2.0 belong to Call of Duty
+            match k {
+                "dpi" => c.dpi = v.parse().unwrap_or(c.dpi),
+                "auto" => c.auto = parse_bool(v),
+                "main" => c.main = v.to_string(),
+                "sens" => c.cod().sens = v.parse().unwrap_or(6.0),
+                "ads" => c.cod().ads = v.parse().unwrap_or(1.0),
+                "fov" => c.cod().fov = v.parse().unwrap_or(100.0),
+                "title" => {
+                    if !v.is_empty() {
+                        c.cod().titles = v.to_string()
+                    }
+                }
+                _ => {
+                    let Some(rest) = k.strip_prefix("game.") else { continue };
+                    let Some((id, field)) = rest.rsplit_once('.') else { continue };
+                    if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+                        continue;
+                    }
+                    if !c.games.iter().any(|g| g.id == id) {
+                        if games::builtin(id).is_some() || !id.starts_with("custom") {
+                            continue;
+                        }
+                        c.games.push(GameProfile { id: id.to_string(), name: id.to_string(), titles: String::new(), yaw: 0.0066, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, enabled: true });
+                    }
+                    let custom = games::builtin(id).is_none();
+                    let g = c.games.iter_mut().find(|g| g.id == id).unwrap();
+                    match field {
+                        "enabled" => g.enabled = parse_bool(v),
+                        "sens" => g.sens = v.parse().unwrap_or(g.sens),
+                        "ads" => g.ads = v.parse().unwrap_or(g.ads),
+                        "fov" => g.fov = v.parse().unwrap_or(g.fov),
+                        "right_ads" => g.right_ads = parse_bool(v),
+                        "titles" => g.titles = v.to_string(),
+                        "name" if custom => g.name = v.to_string(),
+                        "yaw" if custom => g.yaw = v.parse::<f64>().ok().filter(|y| *y > 0.0 && y.is_finite()).unwrap_or(g.yaw),
                         _ => {}
                     }
                 }
             }
         }
+        if !c.games.iter().any(|g| g.id == c.main) {
+            c.main = "cod".into();
+        }
         c
     }
-    pub fn save(&self, base: &Path) {
-        let s = format!(
-            "dpi={}\nsens={}\nads={}\nfov={}\ntitle={}\nauto={}\n",
-            self.dpi, self.sens, self.ads, self.fov, self.title.replace('\n', " "), if self.auto { 1 } else { 0 }
-        );
-        let _ = std::fs::write(base.join("aimlens.ini"), s);
+
+    fn cod(&mut self) -> &mut GameProfile {
+        if !self.games.iter().any(|g| g.id == "cod") {
+            self.games.insert(0, GameProfile::from_builtin(&games::BUILT_IN[0]));
+        }
+        self.games.iter_mut().find(|g| g.id == "cod").unwrap()
     }
-    pub fn settings(&self) -> Settings {
-        let mut s = Settings::new(self.dpi, self.sens, self.fov);
-        s.ads = self.ads;
+
+    pub fn to_text(&self) -> String {
+        let mut s = format!("dpi={}\nauto={}\nmain={}\n", self.dpi, if self.auto { 1 } else { 0 }, self.main);
+        for g in &self.games {
+            let one = |s: &mut String, f: &str, v: String| s.push_str(&format!("game.{}.{}={}\n", g.id, f, v.replace('\n', " ")));
+            if g.is_custom() {
+                one(&mut s, "name", g.name.clone());
+                one(&mut s, "yaw", format!("{}", g.yaw));
+            }
+            one(&mut s, "enabled", (g.enabled as u8).to_string());
+            one(&mut s, "sens", format!("{}", g.sens));
+            one(&mut s, "ads", format!("{}", g.ads));
+            one(&mut s, "fov", format!("{}", g.fov));
+            one(&mut s, "right_ads", (g.right_ads as u8).to_string());
+            one(&mut s, "titles", g.titles.clone());
+        }
         s
     }
-}
 
-pub fn cm_per_360(dpi: f64, sens: f64) -> f64 {
-    360.0 / (sens * COD_YAW * dpi.max(1.0)).max(1e-9) * 2.54
+    /// Saved through a temporary file, so the recorder never reads half a file.
+    pub fn save(&self, base: &Path) {
+        let tmp = base.join("aimlens.ini.tmp");
+        if std::fs::write(&tmp, self.to_text()).is_ok() && std::fs::rename(&tmp, base.join("aimlens.ini")).is_err() {
+            let _ = std::fs::write(base.join("aimlens.ini"), self.to_text());
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    pub fn game(&self, id: &str) -> Option<&GameProfile> {
+        self.games.iter().find(|g| g.id == id)
+    }
+
+    pub fn main_game(&self) -> &GameProfile {
+        self.game(&self.main).or_else(|| self.game("cod")).unwrap_or(&self.games[0])
+    }
+
+    /// The game in a window, from its title and class name.
+    pub fn match_window(&self, title: &str, class: &str) -> Option<&GameProfile> {
+        if title.trim().is_empty() || games::never_a_game(title, class) {
+            return None;
+        }
+        self.games.iter().filter(|g| g.enabled).find(|g| games::title_matches(title, &g.titles))
+    }
+
+    /// Adds an empty custom game and returns its id.
+    pub fn add_custom(&mut self) -> String {
+        let mut n = 1;
+        while self.games.iter().any(|g| g.id == format!("custom{n}")) {
+            n += 1;
+        }
+        let id = format!("custom{n}");
+        self.games.push(GameProfile { id: id.clone(), name: format!("My game {n}"), titles: String::new(), yaw: 0.022, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, enabled: true });
+        id
+    }
 }
 
 // ---------------------------------------------------------------- log
@@ -110,6 +257,12 @@ pub struct Status {
     pub mb: f64,
     pub device: String,
     pub updated_unix: u64,
+    /// the recording being written (its file stem), so the window leaves it alone
+    #[serde(default)]
+    pub file: String,
+    /// the game being recorded, or the one in front
+    #[serde(default)]
+    pub game: String,
 }
 
 pub fn unix_now() -> u64 {
@@ -143,6 +296,12 @@ pub struct FindingJ {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionData {
     pub version: u32,
+    #[serde(default)]
+    pub game_id: String,
+    #[serde(default)]
+    pub game: String,
+    #[serde(default)]
+    pub yaw: f64,
     pub started: String,
     pub minutes: f64,
     pub aim_minutes: f64,
@@ -192,6 +351,9 @@ pub struct SessionData {
 pub struct SessionMeta {
     pub name: String,
     pub note: String,
+    /// the game this session was played in, when the user changed it
+    #[serde(default)]
+    pub game: Option<String>,
     pub dpi: Option<f64>,
     pub sens: Option<f64>,
     pub ads: Option<f64>,
@@ -256,16 +418,38 @@ pub fn list_sessions(base: &Path) -> Vec<SessionEntry> {
     v
 }
 
+/// The game and settings a session is analysed with.
+pub struct SessionSetup {
+    pub set: Settings,
+    pub game_id: String,
+    pub game: String,
+}
+
 /// The settings a session is analysed with: its own overrides first, then
-/// what was recorded in the file.
-pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> Settings {
+/// what was recorded in the file. Recordings from before 2.1 are Call of Duty.
+pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> SessionSetup {
+    let cfg = Config::load(base);
     let mut set = Settings::new(
         meta.dpi.unwrap_or_else(|| r.get_f64("dpi", 800.0)),
         meta.sens.unwrap_or_else(|| r.get_f64("sens", 6.0)),
         r.get_f64("fov", 100.0),
     );
-    set.yaw = r.get_f64("yaw", COD_YAW);
-    set.ads = meta.ads.unwrap_or_else(|| r.get_f64("ads", 1.0));
+    let rec_game = r.header.get("game").cloned().filter(|g| !g.is_empty()).unwrap_or_else(|| "cod".into());
+    let (game_id, game) = match meta.game.as_ref().and_then(|id| cfg.game(id)) {
+        // the user picked another game for this session: use that game's maths
+        Some(g) if g.id != rec_game => {
+            set.yaw = g.yaw;
+            set.right_ads = g.right_ads;
+            (g.id.clone(), g.name.clone())
+        }
+        _ => {
+            set.yaw = r.get_f64("yaw", COD_YAW);
+            set.right_ads = r.header.get("right_ads").map(|v| parse_bool(v)).unwrap_or(true);
+            let name = r.header.get("game_name").cloned().filter(|n| !n.is_empty()).or_else(|| cfg.game(&rec_game).map(|g| g.name.clone())).unwrap_or_else(|| "Call of Duty".into());
+            (rec_game, name)
+        }
+    };
+    set.ads = if set.right_ads { meta.ads.unwrap_or_else(|| r.get_f64("ads", 1.0)) } else { 1.0 };
     set.background = match r.header.get("background") {
         Some(v) => v == "1",
         None => !r.get("title").trim().is_empty(),
@@ -274,7 +458,7 @@ pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> 
         set.checked_hz = mc.0;
         set.checked_steady = mc.1;
     }
-    set
+    SessionSetup { set, game_id, game }
 }
 
 fn level_name(l: &Level) -> &'static str {
@@ -286,7 +470,8 @@ fn level_name(l: &Level) -> &'static str {
     }
 }
 
-pub fn session_data(sm: &Summary, set: &Settings, started: &str, device: &str) -> SessionData {
+pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &str) -> SessionData {
+    let set = &setup.set;
     use analysis::FlickKind;
     let judged: Vec<&analysis::Flick> = sm
         .flicks
@@ -316,6 +501,9 @@ pub fn session_data(sm: &Summary, set: &Settings, started: &str, device: &str) -
     }
     SessionData {
         version: ANALYSIS_VERSION,
+        game_id: setup.game_id.clone(),
+        game: setup.game.clone(),
+        yaw: set.yaw,
         started: started.to_string(),
         minutes: sm.duration_s / 60.0,
         aim_minutes: sm.aim_time_s / 60.0,
@@ -363,13 +551,13 @@ pub fn session_data(sm: &Summary, set: &Settings, started: &str, device: &str) -
 /// it, and rewrite its HTML report. Returns the data.
 pub fn analyse_session(base: &Path, entry: &SessionEntry) -> Result<SessionData, String> {
     let r = rec::read(&entry.rec).map_err(|e| format!("Could not read {}: {}", entry.rec.display(), e))?;
-    let set = session_settings(base, &r, &entry.meta);
-    let sm = analysis::analyze(&r.events, &set);
-    let data = session_data(&sm, &set, &r.get("started"), &r.get("device"));
+    let setup = session_settings(base, &r, &entry.meta);
+    let sm = analysis::analyze(&r.events, &setup.set);
+    let data = session_data(&sm, &setup, &r.get("started"), &r.get("device"));
     let mut meta = load_meta(&entry.rec);
     meta.data = Some(data.clone());
     save_meta(&entry.rec, &meta);
-    let html = crate::report::session_html(&sm, &set, "Aim Lens report", &r.get("started"), &r.get("device"), &history_rows(base), false);
+    let html = crate::report::session_html(&sm, &setup.set, &setup.game, "Aim Lens report", &r.get("started"), &r.get("device"), &history_rows(base), false);
     let dir = base.join("reports");
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{}.html", entry.stem)), html);
@@ -458,6 +646,92 @@ pub fn append_csv(p: &Path, row: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_legacy_and_roundtrip() {
+        // a 2.0 settings file: its sensitivity belongs to Call of Duty
+        let c = Config::parse("dpi=1600\nsens=3.1\nads=0.55\nfov=100\ntitle=Call of Duty\nauto=1\n");
+        assert_eq!(c.dpi, 1600.0);
+        let cod = c.game("cod").unwrap();
+        assert_eq!((cod.sens, cod.ads), (3.1, 0.55));
+        assert!(c.game("valorant").is_some());
+        assert_eq!(c.main, "cod");
+        // a custom game survives a save and load
+        let mut c2 = c.clone();
+        let id = c2.add_custom();
+        {
+            let g = c2.games.iter_mut().find(|g| g.id == id).unwrap();
+            g.name = "Rainbow Six Siege".into();
+            g.titles = "Rainbow Six".into();
+            g.sens = 10.0;
+            g.yaw = games::yaw_from_cm(40.0, 1600.0, 10.0);
+            g.right_ads = false;
+        }
+        c2.games.iter_mut().find(|g| g.id == "valorant").unwrap().sens = 0.31;
+        c2.main = id.clone();
+        let c3 = Config::parse(&c2.to_text());
+        assert_eq!(c3, c2);
+        let r6 = c3.game(&id).unwrap();
+        assert!((r6.cm360(1600.0) - 40.0).abs() < 1e-6);
+        // window matching
+        assert_eq!(c3.match_window("Rainbow Six", "R6Game").map(|g| g.id.as_str()), Some(id.as_str()));
+        assert_eq!(c3.match_window("VALORANT  ", "UnrealWindow").map(|g| g.id.as_str()), Some("valorant"));
+        assert!(c3.match_window("VALORANT - YouTube - Google Chrome", "Chrome_WidgetWin_1").is_none());
+        assert!(c3.match_window("", "").is_none());
+        // a game switched off isn't recognised
+        let mut c4 = c3.clone();
+        c4.games.iter_mut().find(|g| g.id == "valorant").unwrap().enabled = false;
+        assert!(c4.match_window("VALORANT", "UnrealWindow").is_none());
+        // bad lines are ignored
+        let c5 = Config::parse("game.../x.sens=4\ngame.cs2.yaw=99\ngame.custom9.yaw=-1\n");
+        assert_eq!(c5.game("cs2").unwrap().yaw, 0.022);
+        assert_eq!(c5.game("custom9").unwrap().yaw, 0.0066);
+    }
+
+    #[test]
+    fn other_game_session() {
+        // a Valorant session: degrees come from Valorant's scale
+        let base = std::env::temp_dir().join("aimlens_store_test_val");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(sessions_dir(&base)).unwrap();
+        let mut set = Settings::new(800.0, 0.4, 103.0);
+        set.yaw = 0.07;
+        let evs = crate::synth::session(&crate::synth::Profile::good(), &set, 300.0, 5);
+        let mut h = std::collections::BTreeMap::new();
+        h.insert("sens".to_string(), "0.4".to_string());
+        h.insert("dpi".to_string(), "800".to_string());
+        h.insert("game".to_string(), "valorant".to_string());
+        h.insert("game_name".to_string(), "Valorant".to_string());
+        h.insert("yaw".to_string(), "0.07".to_string());
+        h.insert("right_ads".to_string(), "1".to_string());
+        h.insert("started".to_string(), "2026-12-23 20:00".to_string());
+        let p = sessions_dir(&base).join("aim-2026-12-23_20-00.aimrec");
+        let mut w = rec::Writer::create(&p, &h).unwrap();
+        for e in &evs {
+            w.push(e).unwrap();
+        }
+        w.finish().unwrap();
+        let d = analyse_session(&base, &list_sessions(&base)[0]).unwrap();
+        assert_eq!(d.game_id, "valorant");
+        assert_eq!(d.game, "Valorant");
+        assert!((d.cm360 - 40.82).abs() < 0.05, "{}", d.cm360);
+        assert!(d.flicks_judged > 50);
+        // moving it to Call of Duty by hand changes the scale
+        let mut m = load_meta(&p);
+        m.game = Some("cod".into());
+        save_meta(&p, &m);
+        let d2 = analyse_session(&base, &list_sessions(&base)[0]).unwrap();
+        assert_eq!(d2.game_id, "cod");
+        assert!(d2.cm360 > d.cm360 * 5.0);
+        // a game where the right button isn't aim down sights ignores the ADS multiplier
+        let r = rec::read(&p).unwrap();
+        let mut m2 = SessionMeta { game: Some("cs2".into()), ads: Some(0.5), ..Default::default() };
+        let s2 = session_settings(&base, &r, &m2);
+        assert!(!s2.set.right_ads);
+        assert_eq!(s2.set.ads, 1.0);
+        m2.game = Some("cod".into());
+        assert_eq!(session_settings(&base, &r, &m2).set.ads, 0.5);
+    }
     #[test]
     fn index_roundtrip() {
         let base = std::env::temp_dir().join("aimlens_store_test");

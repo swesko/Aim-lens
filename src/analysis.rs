@@ -5,6 +5,7 @@ use crate::rec::{self, Ev};
 
 /// Degrees the camera turns per mouse count at sensitivity 1.0 in recent
 /// Call of Duty games (same value as most sensitivity converters use).
+/// Other games are in games.rs; recordings carry their own value.
 pub const COD_YAW: f64 = 0.0066;
 /// Angle of a head (about 20 cm wide) seen from 30 m, in degrees.
 pub const HEAD_30M_DEG: f64 = 0.38;
@@ -24,11 +25,14 @@ pub struct Settings {
     pub checked_date: f64,
     /// ADS sensitivity multiplier (Black Ops: "ADS Sensitivity Multiplier").
     pub ads: f64,
+    /// Holding the right button aims down sights in this game. When it
+    /// doesn't (CS2, Overwatch), right-button time is treated as normal aim.
+    pub right_ads: bool,
 }
 
 impl Settings {
     pub fn new(dpi: f64, sens: f64, fov: f64) -> Settings {
-        Settings { dpi, sens, fov, yaw: COD_YAW, background: false, checked_hz: 0.0, checked_steady: 0.0, checked_date: 0.0, ads: 1.0 }
+        Settings { dpi, sens, fov, yaw: COD_YAW, background: false, checked_hz: 0.0, checked_steady: 0.0, checked_date: 0.0, ads: 1.0, right_ads: true }
     }
     pub fn mm_per_deg(&self) -> f64 {
         25.4 / (self.deg_per_count() * self.dpi.max(1.0))
@@ -586,6 +590,9 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
 
     // while aiming down sights the game turns slower by the ADS multiplier
     let ads_mult = set.ads.clamp(0.05, 5.0);
+    if !set.right_ads {
+        r_iv.clear();
+    }
     let bursts = build_bursts(&aim, dpc, win, &|t| if inside(&r_iv, t) { ads_mult } else { 1.0 });
     sm.aim_time_s = bursts.iter().map(|b| b.n() as f64).sum::<f64>() / 1000.0;
 

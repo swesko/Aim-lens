@@ -3,7 +3,7 @@
 
 use aimlens::files;
 #[allow(unused_imports)]
-use aimlens::{analysis, rec, report, store, synth};
+use aimlens::{analysis, games, rec, report, store, synth};
 #[cfg(windows)]
 mod win;
 

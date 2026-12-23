@@ -158,7 +158,7 @@ pub fn session(p: &Profile, set: &Settings, secs: f64, seed: u64) -> Vec<Ev> {
     let dpc = set.deg_per_count();
     let period = 1000.0 / p.poll_hz;
     let (f1, f2) = (r.range(7.0, 11.0), r.range(7.0, 11.0));
-    let (ph1, ph2) = (r.range(0.0, 6.28), r.range(0.0, 6.28));
+    let (ph1, ph2) = (r.range(0.0, std::f64::consts::TAU), r.range(0.0, std::f64::consts::TAU));
     let mut evs: Vec<Ev> = Vec::new();
     let mut mi = 0usize;
     let mut base = (0.0f64, 0.0f64);
