@@ -1,4 +1,4 @@
-Aim Lens 2.1
+Aim Lens 2.2
 ============
 
 Two files that go in the same folder:
@@ -9,6 +9,17 @@ Two files that go in the same folder:
   AimLensStudio.exe  the window (6 MB): sessions, comparisons, trends, aim tests,
                      mouse checks, settings and the log. Open it when you want to
                      look at your aim, close it while you play.
+
+What's new in 2.2
+-----------------
+- Aimed flicks: a flick now counts as aimed at someone when a shot follows
+  within 0.6 seconds, or when you aim down sights during it or just after it.
+  So flicks where you aimed but didn't shoot count too (in games where the
+  right button aims down sights).
+- In-game accuracy: on the Sessions page, click Edit on a session and type the
+  accuracy the game showed for it, if it shows one. Trends puts it next to
+  Aim Lens's numbers and, from 4 sessions, says which of them moves with your
+  accuracy the most. Compare shows it too.
 
 What's new in 2.1
 -----------------
@@ -86,8 +97,9 @@ is open.
 
 What it can't do
 ----------------
-- It can't see hits in the game; "misses" in sessions are estimates from how the
-  mouse moved around each click. The Aim test gives real hit counts.
+- It can't see targets or hits in the game; "misses" in sessions are estimates
+  from how the mouse moved around each click. The Aim test gives real hit
+  counts, and the in-game accuracy you type in shows what the game measured.
 - While aiming down sights it uses your ADS multiplier, but not the extra effect
   of scope zoom.
 - While a game is in front, Windows hands background programs the mouse in bundles
@@ -102,5 +114,5 @@ sessions\*.aimrec           recordings; *.json next to them = saved results, nam
 reports\*.html              printable reports (the Full report button)
 mousecheck.txt, mousecheck_history.csv, aimtest_history.csv, status.json
 
-Source code: aim-lens-2.1-source.zip, and the Aim-lens repository on GitHub. Build with Rust: cargo build --release
+Source code: aim-lens-2.2-source.zip, and the Aim-lens repository on GitHub. Build with Rust: cargo build --release
 (Windows target: x86_64-pc-windows-gnu or msvc).

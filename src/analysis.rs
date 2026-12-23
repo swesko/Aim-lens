@@ -70,6 +70,9 @@ pub struct Flick {
     /// A shot followed soon after: a flick onto an enemy, not just a turn.
     pub shot: bool,
     pub ads: bool,
+    /// Aimed at something: a shot followed, or you aimed down sights during
+    /// the flick or within 0.6 s after it (games where the right button is ADS).
+    pub aimed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,9 +135,14 @@ pub struct Summary {
     pub wobble_avg: f64,
     /// landing bins: <-40,-40..-25,-25..-8,-8..8,8..25,25..40,>40
     pub landing_bins: [u64; 7],
-    /// Which flicks the flick numbers come from (shot flicks or all turns).
+    /// Which flicks the flick numbers come from: aimed flicks (a shot or
+    /// aiming down sights followed) when there are enough, or all turns.
     pub flick_basis_shots: bool,
     pub n_shot_flicks: usize,
+    /// aimed flicks: shot or aimed down sights
+    pub n_aimed_flicks: usize,
+    /// of those, aimed down sights without a shot
+    pub n_ads_only_flicks: usize,
     pub n_big_turns: usize,
 
     // shots
@@ -360,6 +368,7 @@ fn find_flicks(b: &Burst) -> Vec<Flick> {
             wobbles,
             kind,
             shot: false,
+            aimed: false,
             ads: false,
         });
         last_end = if kind == FlickKind::Unclear { pend } else { cend };
@@ -558,6 +567,7 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
     let mut l_iv: Vec<(i64, i64)> = Vec::new();
     let mut r_iv: Vec<(i64, i64)> = Vec::new();
     let mut presses: Vec<i64> = Vec::new();
+    let mut r_presses: Vec<i64> = Vec::new();
     {
         let (mut ld, mut rd): (Option<i64>, Option<i64>) = (None, None);
         for e in &aim {
@@ -573,6 +583,7 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
             }
             if e.flags & rec::R_DOWN != 0 {
                 rd = Some(t);
+                r_presses.push(t);
                 sm.rclicks += 1;
             }
             if e.flags & rec::R_UP != 0 {
@@ -592,6 +603,7 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
     let ads_mult = set.ads.clamp(0.05, 5.0);
     if !set.right_ads {
         r_iv.clear();
+        r_presses.clear();
     }
     let bursts = build_bursts(&aim, dpc, win, &|t| if inside(&r_iv, t) { ads_mult } else { 1.0 });
     sm.aim_time_s = bursts.iter().map(|b| b.n() as f64).sum::<f64>() / 1000.0;
@@ -610,13 +622,18 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
         let k = presses.partition_point(|&p| p < f.t_start_ms as i64);
         f.shot = presses.get(k).map(|&p| p <= pend + 600).unwrap_or(false);
         f.ads = inside(&r_iv, pend);
+        let kr = r_presses.partition_point(|&p| p < f.t_start_ms as i64);
+        let ads_after = r_presses.get(kr).map(|&p| p <= pend + 600).unwrap_or(false);
+        f.aimed = f.shot || f.ads || ads_after;
     }
     let in_range = |f: &&Flick| f.kind != FlickKind::Unclear && f.size_deg <= FLICK_MAX_DEG;
     sm.n_big_turns = all_flicks.iter().filter(|f| f.kind != FlickKind::Unclear && f.size_deg > FLICK_MAX_DEG).count();
     sm.n_unclear = all_flicks.iter().filter(|f| f.kind == FlickKind::Unclear).count();
     sm.n_shot_flicks = all_flicks.iter().filter(in_range).filter(|f| f.shot).count();
-    sm.flick_basis_shots = sm.n_shot_flicks >= 30;
-    let basis: Vec<&Flick> = all_flicks.iter().filter(in_range).filter(|f| !sm.flick_basis_shots || f.shot).collect();
+    sm.n_aimed_flicks = all_flicks.iter().filter(in_range).filter(|f| f.aimed).count();
+    sm.n_ads_only_flicks = all_flicks.iter().filter(in_range).filter(|f| f.aimed && !f.shot).count();
+    sm.flick_basis_shots = sm.n_aimed_flicks >= 30;
+    let basis: Vec<&Flick> = all_flicks.iter().filter(in_range).filter(|f| !sm.flick_basis_shots || f.aimed).collect();
     for f in &basis {
         match f.kind {
             FlickKind::Clean => sm.n_clean += 1,
@@ -858,7 +875,7 @@ pub fn verdicts(sm: &Summary, set: &Settings) -> Vec<Finding> {
     }
 
     // flicks
-    let what = if sm.flick_basis_shots { "flicks onto a target you then shot at" } else { "flicks" };
+    let what = if sm.flick_basis_shots { "aimed flicks (followed by a shot or by aiming down sights)" } else { "flicks" };
     if enough_flicks {
         let lower = |pct: f64| format!("{:.2}", set.sens * (1.0 - pct / 100.0));
         let higher = |pct: f64| format!("{:.2}", set.sens * (1.0 + pct / 100.0));
@@ -1000,6 +1017,32 @@ mod tests {
         assert_eq!(s.poll_hz_nominal, 1000.0);
         assert!(s.over_pct < 22.0, "over {}", s.over_pct);
         assert!(!s.findings.iter().any(|f| f.level == Level::Problem), "{}", titles(&s));
+    }
+    #[test]
+    fn ads_flicks_count_as_aimed() {
+        // the same player, but every click is an aim-down-sights press instead of a shot
+        let set = Settings::new(800.0, 6.0, 100.0);
+        let mut evs = synth::session(&synth::Profile::high_sens(), &set, 900.0, 11);
+        for e in evs.iter_mut() {
+            let l = e.flags & (rec::L_DOWN | rec::L_UP);
+            e.flags &= !(rec::L_DOWN | rec::L_UP);
+            if l & rec::L_DOWN != 0 {
+                e.flags |= rec::R_DOWN;
+            }
+            if l & rec::L_UP != 0 {
+                e.flags |= rec::R_UP;
+            }
+        }
+        let s = analyze(&evs, &set);
+        assert_eq!(s.n_shot_flicks, 0);
+        assert!(s.n_aimed_flicks >= 30 && s.flick_basis_shots, "{}", s.n_aimed_flicks);
+        assert_eq!(s.n_ads_only_flicks, s.n_aimed_flicks);
+        assert!(s.findings.iter().any(|f| f.title.contains("flick past")), "{}", titles(&s));
+        // a game where the right button isn't ADS: those flicks aren't aimed
+        let set2 = Settings { right_ads: false, ..set };
+        let s2 = analyze(&evs, &set2);
+        assert_eq!(s2.n_aimed_flicks, 0);
+        assert!(!s2.flick_basis_shots);
     }
     #[test]
     fn high_sens_overshoots() {

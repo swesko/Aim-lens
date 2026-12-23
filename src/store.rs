@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the analysis changes, so cached results are rebuilt.
-pub const ANALYSIS_VERSION: u32 = 4;
+pub const ANALYSIS_VERSION: u32 = 5;
 
 // ---------------------------------------------------------------- settings
 
@@ -318,6 +318,9 @@ pub struct SessionData {
     pub interval_bins: [u64; 6],
     pub flicks_judged: usize,
     pub flick_basis_shots: bool,
+    /// aimed flicks that had no shot, only aiming down sights
+    #[serde(default)]
+    pub ads_only_flicks: usize,
     pub over_pct: f64,
     pub under_pct: f64,
     pub clean_pct: f64,
@@ -354,6 +357,9 @@ pub struct SessionMeta {
     /// the game this session was played in, when the user changed it
     #[serde(default)]
     pub game: Option<String>,
+    /// accuracy the game itself showed for this session, in %, typed in by the user
+    #[serde(default)]
+    pub accuracy: Option<f64>,
     pub dpi: Option<f64>,
     pub sens: Option<f64>,
     pub ads: Option<f64>,
@@ -476,7 +482,7 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
     let judged: Vec<&analysis::Flick> = sm
         .flicks
         .iter()
-        .filter(|f| f.kind != FlickKind::Unclear && f.size_deg <= 45.0 && (!sm.flick_basis_shots || f.shot))
+        .filter(|f| f.kind != FlickKind::Unclear && f.size_deg <= 45.0 && (!sm.flick_basis_shots || f.aimed))
         .collect();
     let step = (judged.len() / 3000).max(1);
     let mut over_by_block = Vec::new();
@@ -520,6 +526,7 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
         interval_bins: sm.interval_bins,
         flicks_judged: sm.n_clean + sm.n_over + sm.n_under,
         flick_basis_shots: sm.flick_basis_shots,
+        ads_only_flicks: sm.n_ads_only_flicks,
         over_pct: sm.over_pct,
         under_pct: sm.under_pct,
         clean_pct: sm.clean_pct,

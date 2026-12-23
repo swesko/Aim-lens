@@ -34,6 +34,9 @@ pub struct Edit {
     pub dpi: f64,
     pub sens: f64,
     pub ads: f64,
+    /// accuracy the game showed, if the user knows it
+    pub has_acc: bool,
+    pub accuracy: f64,
 }
 
 pub struct Studio {
@@ -329,11 +332,17 @@ fn make_demo_home() -> PathBuf {
             h.insert("title".to_string(), gp.titles.clone());
             h.insert("background".to_string(), "0".to_string());
             let stem = format!("aim-{}", date.replace(' ', "_").replace(':', "-"));
-            if let Ok(mut w) = aimlens::rec::Writer::create(&sess.join(format!("{stem}.aimrec")), &h) {
+            let path = sess.join(format!("{stem}.aimrec"));
+            if let Ok(mut w) = aimlens::rec::Writer::create(&path, &h) {
                 for e in &evs {
                     let _ = w.push(e);
                 }
                 let _ = w.finish();
+            }
+            // accuracy as the game might have shown it
+            let acc = [Some(17.5), Some(15.0), Some(22.0), Some(23.5), Some(25.0), None][i];
+            if acc.is_some() {
+                store::save_meta(&path, &store::SessionMeta { accuracy: acc, ..Default::default() });
             }
         }
         cfg.save(&home);
@@ -401,6 +410,7 @@ mod recorder {
         Err("The recorder only runs on Windows.".into())
     }
 
+    #[cfg(windows)]
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
     #[cfg(windows)]

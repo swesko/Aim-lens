@@ -196,7 +196,7 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
     } else {
         h += &format!("<div class=\"tile\"><div class=\"k\">Mouse signal</div><div class=\"v\">{:.0} Hz</div><div class=\"n\">{:.0}% of reports on time</div></div>", sm.poll_hz_nominal, sm.poll_steady_pct);
     }
-    h += &format!("<div class=\"tile\"><div class=\"k\">{}</div><div class=\"v\">{}</div><div class=\"n\">{:.0}% past, {:.0}% short, {:.0}% close</div></div>", if sm.flick_basis_shots { "Flicks onto a target you shot" } else { "Flicks found" }, sm.n_clean + sm.n_over + sm.n_under, sm.over_pct, sm.under_pct, sm.clean_pct);
+    h += &format!("<div class=\"tile\"><div class=\"k\">{}</div><div class=\"v\">{}</div><div class=\"n\">{:.0}% past, {:.0}% short, {:.0}% close</div></div>", if sm.flick_basis_shots { "Aimed flicks" } else { "Flicks found" }, sm.n_clean + sm.n_over + sm.n_under, sm.over_pct, sm.under_pct, sm.clean_pct);
     h += &format!("<div class=\"tile\"><div class=\"k\">Shots (left clicks)</div><div class=\"v\">{}</div><div class=\"n\">about {:.0}% look like misses (estimate)</div></div>", sm.clicks, sm.probable_miss_pct);
     h += &format!("<div class=\"tile\"><div class=\"k\">Hand wobble in slow hip-fire aim</div><div class=\"v\">{:.2} mm</div><div class=\"n\">crosshair {:.2}°, {:.0}% of a head at 30 m</div></div>", sm.shake_mm, sm.shake_deg, head_pct);
     h += "</div>";
@@ -215,12 +215,12 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
     h += &format!(
         "<p class=\"note\">{} Typical flick {:.0}°, typical time to settle after it {:.0} ms. Left out: {} turns bigger than 45° (moving around the map) and {} flicks where you moved straight on to something else. Flicks done while aiming down sights: {} of the ones shown.</p>",
         if sm.flick_basis_shots {
-            format!("These are the {} flicks followed by a shot within 0.6 s, so they were aimed at someone.", sm.n_shot_flicks)
+            format!("These are the {} flicks followed within 0.6 s by a shot ({}) or by aiming down sights without a shot ({}), so they were aimed at someone.", sm.n_aimed_flicks, sm.n_aimed_flicks - sm.n_ads_only_flicks, sm.n_ads_only_flicks)
         } else {
-            "Too few flicks were followed by a shot, so these are all flicks up to 45°.".to_string()
+            "Too few flicks were followed by a shot or by aiming down sights, so these are all flicks up to 45°.".to_string()
         },
         sm.median_flick_deg, sm.median_settle_ms, sm.n_big_turns, sm.n_unclear,
-        sm.flicks.iter().filter(|f| f.ads && f.kind != crate::analysis::FlickKind::Unclear && f.size_deg <= 45.0 && (!sm.flick_basis_shots || f.shot)).count()
+        sm.flicks.iter().filter(|f| f.ads && f.kind != crate::analysis::FlickKind::Unclear && f.size_deg <= 45.0 && (!sm.flick_basis_shots || f.aimed)).count()
     );
     h += "</div>";
 

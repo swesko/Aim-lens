@@ -42,6 +42,11 @@ pub fn card<R>(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui) ->
 
 /// A number tile: label, big value, a note under it.
 pub fn kpi(ui: &mut Ui, label: &str, value: &str, note: &str, tone: Option<Color32>) {
+    let _ = kpi_r(ui, label, value, note, tone);
+}
+
+/// A number tile that returns its response (for a hover text).
+pub fn kpi_r(ui: &mut Ui, label: &str, value: &str, note: &str, tone: Option<Color32>) -> egui::Response {
     egui::Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, GRID))
@@ -58,7 +63,8 @@ pub fn kpi(ui: &mut Ui, label: &str, value: &str, note: &str, tone: Option<Color
                 ui.add(egui::Label::new(RichText::new(value).font(bold(26.0)).color(INK)).truncate());
             });
             ui.add(egui::Label::new(small(if note.is_empty() { " " } else { note })).truncate());
-        });
+        })
+        .response
 }
 
 /// An on/off switch. Returns true when it was flipped.

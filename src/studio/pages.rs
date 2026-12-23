@@ -301,13 +301,17 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
     if !cur.meta.note.is_empty() {
         ui.label(RichText::new(&cur.meta.note).italics().color(INK2));
     }
+    if let Some(acc) = cur.meta.accuracy {
+        ui.label(small(format!("In-game accuracy you entered: {acc:.1}%. Aim Lens estimates {:.0}% of shots missed.", d.probable_miss_pct)));
+    }
     ui.add_space(10.0);
 
     // tiles
     ui.columns(5, |c| {
         let fl_note = format!("{:.0}% past · {:.0}% short · {:.0}% close", d.over_pct, d.under_pct, d.clean_pct);
         let tone = if d.over_pct >= 35.0 { Some(CRIT) } else if d.over_pct >= 22.0 { Some(WARN) } else { Some(GOOD) };
-        kpi(&mut c[0], if d.flick_basis_shots { "Flicks onto a target you shot" } else { "Flicks" }, &d.flicks_judged.to_string(), &fl_note, tone);
+        let _ = kpi_r(&mut c[0], if d.flick_basis_shots { "Aimed flicks (shot or ADS)" } else { "Flicks" }, &d.flicks_judged.to_string(), &fl_note, tone)
+            .on_hover_text(if d.flick_basis_shots { format!("Flicks followed within 0.6 s by a shot or by aiming down sights. {} of them had no shot, only aiming down sights.", d.ads_only_flicks) } else { "Too few aimed flicks, so these are all flicks up to 45°.".to_string() });
         let wt = if d.shake_head_pct > 60.0 { CRIT } else if d.shake_head_pct > 35.0 { WARN } else { GOOD };
         kpi(&mut c[1], "Hand wobble (slow hip-fire aim)", &format!("{:.2} mm", d.shake_mm), &format!("crosshair {:.2}° · {:.0}% of a head at 30 m", d.shake_deg, d.shake_head_pct), Some(wt));
         let mt = if d.moving_shot_pct > 30.0 { WARN } else { GOOD };
@@ -412,6 +416,8 @@ fn start_edit(st: &mut Studio, e: &SessionEntry) {
         dpi: if d.dpi > 0.0 { d.dpi } else { st.cfg.dpi },
         sens: if d.sens > 0.0 { d.sens } else { g.sens },
         ads: if d.ads > 0.0 { d.ads } else { g.ads },
+        has_acc: e.meta.accuracy.is_some(),
+        accuracy: e.meta.accuracy.unwrap_or(20.0),
     });
 }
 
@@ -481,6 +487,13 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 ui.label("Note");
                 ui.add(egui::TextEdit::singleline(&mut ed.note).desired_width(420.0));
                 ui.end_row();
+                ui.label("In-game accuracy");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut ed.has_acc, "");
+                    ui.add_enabled(ed.has_acc, egui::DragValue::new(&mut ed.accuracy).range(0.0..=100.0).speed(0.1).max_decimals(1).suffix(" %"));
+                    ui.label(small("from the game's after-match screen or stats, if it shows one"));
+                });
+                ui.end_row();
                 ui.label("Game");
                 let gname = cfg_games.iter().find(|(i, _, _)| *i == ed.game).map(|(_, n, _)| n.clone()).unwrap_or_else(|| ed.game.clone());
                 egui::ComboBox::from_id_salt("edit_game").selected_text(gname).width(220.0).show_ui(ui, |ui| {
@@ -529,18 +542,32 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 let mut m = store::load_meta(&e.rec);
                 m.name = ed.name.trim().to_string();
                 m.note = ed.note.trim().to_string();
-                m.game = Some(ed.game.clone());
-                m.dpi = Some(ed.dpi);
-                m.sens = Some(ed.sens);
-                m.ads = Some(ed.ads);
-                m.data = None;
-                store::save_meta(&e.rec, &m);
-                store::log(&st.base, "window", &format!("session {} set to {}, DPI {}, sens {:.3}, ADS {:.2}", e.stem, ed.game, ed.dpi, ed.sens, ed.ads));
-                st.reload();
-                if let Some(e2) = st.entry(&ed.stem).cloned() {
-                    st.analyse(vec![e2]);
+                m.accuracy = if ed.has_acc { Some((ed.accuracy * 10.0).round() / 10.0) } else { None };
+                // analyse again only when something that changes the numbers changed
+                let d = m.data.clone().unwrap_or_default();
+                let same = m.game.clone().unwrap_or_else(|| game_id_of(&d)) == ed.game
+                    && (d.dpi - ed.dpi).abs() < 1e-9
+                    && (d.sens - ed.sens).abs() < 1e-9
+                    && (d.ads - ed.ads).abs() < 1e-9
+                    && m.data.is_some();
+                if !same {
+                    m.game = Some(ed.game.clone());
+                    m.dpi = Some(ed.dpi);
+                    m.sens = Some(ed.sens);
+                    m.ads = Some(ed.ads);
+                    m.data = None;
                 }
-                st.toast("Saved. Analysing again…");
+                store::save_meta(&e.rec, &m);
+                store::log(&st.base, "window", &format!("session {} saved: {}, DPI {}, sens {:.3}, ADS {:.2}, in-game accuracy {}", e.stem, ed.game, ed.dpi, ed.sens, ed.ads, m.accuracy.map(|a| format!("{a}%")).unwrap_or_else(|| "not given".into())));
+                st.reload();
+                if !same {
+                    if let Some(e2) = st.entry(&ed.stem).cloned() {
+                        st.analyse(vec![e2]);
+                    }
+                    st.toast("Saved. Analysing again…");
+                } else {
+                    st.toast("Saved.");
+                }
             }
         } else if cancel {
             st.edit = None;
@@ -563,8 +590,8 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
     }
     card(ui, "", "", |ui| {
         let recording = st.status.as_ref().filter(|s| s.state == "recording").map(|s| s.file.clone()).unwrap_or_default();
-        egui::Grid::new("sessions").num_columns(13).striped(true).spacing(vec2(16.0, 8.0)).min_col_width(20.0).show(ui, |ui| {
-            for h in ["", "Session", "Game", "Min", "Sens", "ADS", "Past", "Short", "Close", "Wobble", "Fired moving", "Shots", ""] {
+        egui::Grid::new("sessions").num_columns(14).striped(true).spacing(vec2(16.0, 8.0)).min_col_width(20.0).show(ui, |ui| {
+            for h in ["", "Session", "Game", "Min", "Sens", "ADS", "Past", "Short", "Close", "Wobble", "Fired moving", "Shots", "In-game acc.", ""] {
                 ui.label(RichText::new(h).size(12.5).color(INK2));
             }
             ui.end_row();
@@ -585,7 +612,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 match &e.meta.data {
                     _ if !recording.is_empty() && recording == e.stem => {
                         ui.label(RichText::new("recording now").color(CRIT).size(12.5));
-                        for _ in 0..9 {
+                        for _ in 0..10 {
                             ui.label("");
                         }
                     }
@@ -600,10 +627,11 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                         ui.label(RichText::new(format!("{:.2} mm", d.shake_mm)).color(if d.shake_head_pct > 60.0 { CRIT } else if d.shake_head_pct > 35.0 { WARN } else { INK }));
                         ui.label(format!("{:.0}%", d.moving_shot_pct));
                         ui.label(d.shots.to_string());
+                        ui.label(e.meta.accuracy.map(|a| format!("{a:.1}%")).unwrap_or_else(|| "—".into()));
                     }
                     None => {
                         ui.label(small("analysing…"));
-                        for _ in 0..9 {
+                        for _ in 0..10 {
                             ui.label("");
                         }
                     }
@@ -642,6 +670,7 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
         return;
     }
     let named: Vec<(String, egui::Color32, SessionData)> = picked.iter().enumerate().map(|(i, e)| (e.label(), SERIES[i % SERIES.len()], e.meta.data.clone().unwrap())).collect();
+    let accs: Vec<Option<f64>> = picked.iter().map(|e| e.meta.accuracy).collect();
 
     ui.horizontal_wrapped(|ui| {
         for (n, c, d) in &named {
@@ -684,6 +713,17 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
                     };
                     let c = if !neutral && (*v - best).abs() < 1e-9 { GOOD } else { INK };
                     ui.label(RichText::new(txt).color(c));
+                }
+                ui.end_row();
+            }
+            if accs.iter().any(|a| a.is_some()) {
+                ui.label(RichText::new("In-game accuracy (you entered)").color(INK2));
+                let best = accs.iter().flatten().cloned().fold(f64::MIN, f64::max);
+                for a in &accs {
+                    match a {
+                        Some(v) => ui.label(RichText::new(format!("{v:.1}%")).color(if accs.iter().flatten().count() > 1 && (*v - best).abs() < 1e-9 { GOOD } else { INK })),
+                        None => ui.label(RichText::new("—").color(MUTED)),
+                    };
                 }
                 ui.end_row();
             }
@@ -758,6 +798,8 @@ fn trends(st: &mut Studio, ui: &mut Ui) {
     ui.add_space(8.0);
     let mut ds: Vec<(String, SessionData)> = st.sessions.iter().filter(|e| in_filter(st, e)).filter_map(|e| e.meta.data.clone().map(|d| (e.label(), d))).filter(|(_, d)| d.flicks_judged > 0).collect();
     ds.reverse();
+    let mut accs: Vec<Option<f64>> = st.sessions.iter().filter(|e| in_filter(st, e)).filter(|e| e.meta.data.as_ref().map(|d| d.flicks_judged > 0).unwrap_or(false)).map(|e| e.meta.accuracy).collect();
+    accs.reverse();
     if ds.len() < 2 {
         card(ui, "", "", |ui| ui.label("Trends show up after two sessions."));
         return;
@@ -806,6 +848,74 @@ fn trends(st: &mut Studio, ui: &mut Ui) {
                 height: 210.0, x_fmt: Box::new(move |x| xf(x)), y_unit: " ms", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: false, x_whole: true, hide_y: false,
             });
         });
+    });
+    ui.add_space(10.0);
+    accuracy_card(ui, &ds, &accs, &xf, &changes);
+}
+
+/// Pearson correlation of two equal-length lists.
+fn correlation(a: &[f64], b: &[f64]) -> Option<f64> {
+    let n = a.len().min(b.len());
+    if n < 4 {
+        return None;
+    }
+    let (ma, mb) = (a[..n].iter().sum::<f64>() / n as f64, b[..n].iter().sum::<f64>() / n as f64);
+    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let (x, y) = (a[i] - ma, b[i] - mb);
+        sab += x * y;
+        saa += x * x;
+        sbb += y * y;
+    }
+    if saa <= 1e-12 || sbb <= 1e-12 {
+        None
+    } else {
+        Some(sab / (saa * sbb).sqrt())
+    }
+}
+
+/// In-game accuracy next to Aim Lens's numbers, and which of them moves
+/// with it the most in this player's sessions.
+fn accuracy_card(ui: &mut Ui, ds: &[(String, SessionData)], accs: &[Option<f64>], xf: &(impl Fn(f64) -> String + Clone + 'static), changes: &[(f64, egui::Color32)]) {
+    let with: Vec<(usize, f64)> = accs.iter().enumerate().filter_map(|(i, a)| a.map(|v| (i, v))).collect();
+    card(ui, "In-game accuracy and Aim Lens", "Accuracy you typed in from the game, next to Aim Lens's estimate of shots that hit (100% minus estimated misses). The game counts every bullet of a spray, so its number is usually much lower; what matters is whether the two move together. Add accuracy to a session with its Edit button.", |ui| {
+        if with.is_empty() {
+            ui.label(small("No session has an in-game accuracy yet. On the Sessions page, click Edit on a session and fill in In-game accuracy."));
+            return;
+        }
+        let game_pts: Vec<[f64; 2]> = with.iter().map(|&(i, v)| [i as f64, v]).collect();
+        let est_pts: Vec<[f64; 2]> = ds.iter().enumerate().map(|(i, (_, d))| [i as f64, 100.0 - d.probable_miss_pct]).collect();
+        let xf = xf.clone();
+        lines(ui, "tr_acc", vec![Series::new("in-game accuracy", GOOD, game_pts).points(), Series::new("Aim Lens est. hits", S1, est_pts).points()], LineOpts {
+            height: 210.0, x_fmt: Box::new(move |x| xf(x)), y_unit: "%", vlines: changes.to_vec(), y_min: Some(0.0), y_max: Some(100.0), legend: true, x_whole: true, hide_y: false,
+        });
+        // which Aim Lens number moves with the game's accuracy?
+        let acc: Vec<f64> = with.iter().map(|&(_, v)| v).collect();
+        let pick = |f: &dyn Fn(&SessionData) -> f64| -> Vec<f64> { with.iter().map(|&(i, _)| f(&ds[i].1)).collect() };
+        let cands: Vec<(&str, Option<f64>)> = vec![
+            ("flicks past the target", correlation(&acc, &pick(&|d| d.over_pct))),
+            ("flicks stopped short", correlation(&acc, &pick(&|d| d.under_pct))),
+            ("hand wobble", correlation(&acc, &pick(&|d| d.shake_mm))),
+            ("crosshair wobble", correlation(&acc, &pick(&|d| d.shake_head_pct))),
+            ("shots fired while moving", correlation(&acc, &pick(&|d| d.moving_shot_pct))),
+            ("settle time", correlation(&acc, &pick(&|d| d.median_settle_ms))),
+            ("cm per 360° (more cm = slower sensitivity)", correlation(&acc, &pick(&|d| d.cm360))),
+        ];
+        let mut ok: Vec<(&str, f64)> = cands.into_iter().filter_map(|(n, r)| r.map(|r| (n, r))).collect();
+        if ok.is_empty() {
+            ui.label(small(format!("With {} session(s) that have an accuracy, it's too early to see what moves with it. Aim Lens starts comparing at 4.", with.len())));
+            return;
+        }
+        ok.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
+        let strength = |r: f64| if r.abs() >= 0.7 { "strongly" } else if r.abs() >= 0.4 { "clearly" } else { "only weakly" };
+        let (n, r) = ok[0];
+        let dir = if r < 0.0 { "your accuracy was lower" } else { "your accuracy was higher" };
+        ui.label(format!("Across {} sessions, when {} was higher, {} ({}, r = {:.2}).", acc.len(), n, dir, strength(r), r));
+        ui.add_space(4.0);
+        let rest: Vec<String> = ok.iter().skip(1).take(3).map(|(n, r)| format!("{n} r = {r:.2}")).collect();
+        if !rest.is_empty() {
+            ui.label(small(format!("Next: {}. With few sessions this is a hint, not proof; it firms up as you add more.", rest.join(" · "))));
+        }
     });
 }
 
