@@ -27,7 +27,7 @@ On Windows, unzip both `.exe` files into one folder (for example `Documents\AimL
   - **Trends**: every session in order, with sensitivity and game changes marked, plus your in-game accuracy and which Aim Lens number moves with it.
   - **Aim test**: real hits and misses at your sensitivity, 15% lower and 15% higher, without telling you which is which.
   - **Mouse check**: your mouse's real report rate in about 4 seconds.
-  - **Settings**: mouse DPI and a games list with each game's sensitivity, ADS multiplier, field of view and window title.
+  - **Settings**: mouse DPI and a games list with each game's sensitivity, ADS multiplier, fire rate, field of view and window title. "Windows seen in front" links a game's window in one click if it isn't recognised.
 
 | Sessions | Compare |
 |---|---|
@@ -65,7 +65,7 @@ Only each game's maker can say for certain what its anti-cheat accepts.
 
 ## Limits
 
-- It can't see targets or hits in the game. Flick quality is judged on aimed flicks: ones followed within 0.6 s by a shot or by aiming down sights. "Misses" are estimates. The Aim test gives real hit counts, and you can type in the accuracy the game shows after a match to compare.
+- It can't see targets or hits in the game. Flick quality is judged on aimed flicks: ones followed within 0.6 s by a shot or by aiming down sights. A held trigger counts as rounds at the fire rate you set for the game. "Misses" are estimates. The Aim test gives real hit counts, and you can type in the accuracy the game shows after a match to compare.
 - While a game is in front, Windows hands background programs the mouse in bundles of about 125 a second. No movement is lost; the Mouse check measures the real rate.
 
 ## Build from source

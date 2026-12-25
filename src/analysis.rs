@@ -28,11 +28,14 @@ pub struct Settings {
     /// Holding the right button aims down sights in this game. When it
     /// doesn't (CS2, Overwatch), right-button time is treated as normal aim.
     pub right_ads: bool,
+    /// Fire rate of the main weapon in rounds per minute, so a held trigger
+    /// counts as the rounds it fires. 0 = one round per click (semi-auto).
+    pub rpm: f64,
 }
 
 impl Settings {
     pub fn new(dpi: f64, sens: f64, fov: f64) -> Settings {
-        Settings { dpi, sens, fov, yaw: COD_YAW, background: false, checked_hz: 0.0, checked_steady: 0.0, checked_date: 0.0, ads: 1.0, right_ads: true }
+        Settings { dpi, sens, fov, yaw: COD_YAW, background: false, checked_hz: 0.0, checked_steady: 0.0, checked_date: 0.0, ads: 1.0, right_ads: true, rpm: 0.0 }
     }
     pub fn mm_per_deg(&self) -> f64 {
         25.4 / (self.deg_per_count() * self.dpi.max(1.0))
@@ -149,6 +152,13 @@ pub struct Summary {
     pub clicks: usize,
     pub taps: usize,
     pub holds: usize,
+    /// rounds fired, estimated from how long the trigger was held and the fire rate
+    pub rounds: usize,
+    /// rounds that went off while the crosshair was flicking fast
+    pub rounds_moving: usize,
+    pub rounds_moving_pct: f64,
+    /// estimated share of rounds that missed (an estimate, not game data)
+    pub round_miss_pct: f64,
     pub click_ctx: [u64; 4],
     pub moving_shot_pct: f64,
     pub reaims: usize,
@@ -716,6 +726,22 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
     }
     sm.clicks = shots.len();
     let mut side_rates = Vec::new();
+    // rounds: a held trigger fires one round every 60000/rpm ms
+    let rpm = if set.rpm.is_finite() && set.rpm >= 30.0 { set.rpm.min(2000.0) } else { 0.0 };
+    let in_flick = |t: f64| all_flicks.iter().any(|f| t >= f.t_start_ms && t < f.t_pend_ms);
+    for &(d, u) in &shots {
+        let held = (u - d) as f64 / 1000.0;
+        let n = if rpm > 0.0 { 1 + (held * rpm / 60000.0).floor() as usize } else { 1 };
+        let n = n.min(400);
+        let gap = if rpm > 0.0 { 60000.0 / rpm } else { 0.0 };
+        for k in 0..n {
+            let t = d as f64 / 1000.0 + k as f64 * gap;
+            sm.rounds += 1;
+            if in_flick(t) || speed_at(t) > FLICK_PEAK_DPS {
+                sm.rounds_moving += 1;
+            }
+        }
+    }
     for (idx, &(d, u)) in shots.iter().enumerate() {
         let tm = d as f64 / 1000.0;
         let held = (u - d) as f64 / 1000.0;
@@ -780,6 +806,12 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
         let flick_shots = sm.click_ctx[ClickCtx::Flicking as usize] as f64;
         let est = sm.reaims as f64 + 0.6 * flick_shots + 0.3 * sm.correcting_taps as f64;
         sm.probable_miss_pct = (est * 100.0 / sm.clicks as f64).min(100.0);
+    }
+    if sm.rounds > 0 {
+        sm.rounds_moving_pct = sm.rounds_moving as f64 * 100.0 / sm.rounds as f64;
+        // re-aims and correcting taps are single shots; moving rounds miss often
+        let est = sm.reaims as f64 + 0.3 * sm.correcting_taps as f64 + 0.6 * sm.rounds_moving as f64;
+        sm.round_miss_pct = (est * 100.0 / sm.rounds as f64).min(100.0);
     }
     sm.spray_side_dps = median(&mut side_rates);
 
@@ -1043,6 +1075,29 @@ mod tests {
         let s2 = analyze(&evs, &set2);
         assert_eq!(s2.n_aimed_flicks, 0);
         assert!(!s2.flick_basis_shots);
+    }
+    #[test]
+    fn held_trigger_counts_rounds() {
+        // a 1-second hold at 600 rounds per minute is 11 rounds (one at the press, then every 100 ms)
+        let mut set = Settings::new(800.0, 6.0, 100.0);
+        let mut evs = Vec::new();
+        let mut t = 0u64;
+        for i in 0..4000u64 {
+            t += 1000;
+            evs.push(Ev { t_us: t, dx: if i % 2 == 0 { 1 } else { -1 }, dy: 0, flags: rec::FOCUS, dev: 0 });
+        }
+        evs.push(Ev { t_us: 1_000_000, dx: 0, dy: 0, flags: rec::FOCUS | rec::L_DOWN, dev: 0 });
+        evs.push(Ev { t_us: 2_000_000, dx: 0, dy: 0, flags: rec::FOCUS | rec::L_UP, dev: 0 });
+        evs.push(Ev { t_us: 3_000_000, dx: 0, dy: 0, flags: rec::FOCUS | rec::L_DOWN, dev: 0 });
+        evs.push(Ev { t_us: 3_050_000, dx: 0, dy: 0, flags: rec::FOCUS | rec::L_UP, dev: 0 });
+        evs.sort_by_key(|e| e.t_us);
+        set.rpm = 600.0;
+        let s = analyze(&evs, &set);
+        assert_eq!(s.clicks, 2);
+        assert_eq!(s.rounds, 12, "{}", s.rounds);
+        set.rpm = 0.0;
+        let s = analyze(&evs, &set);
+        assert_eq!(s.rounds, 2);
     }
     #[test]
     fn high_sens_overshoots() {

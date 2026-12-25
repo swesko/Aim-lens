@@ -19,6 +19,8 @@ pub struct BuiltIn {
     pub right_ads: bool,
     pub ads_label: &'static str,
     pub fov_default: f64,
+    /// typical fire rate of an automatic rifle in the game (rounds per minute)
+    pub rpm_default: f64,
     pub note: &'static str,
 }
 
@@ -38,6 +40,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: true,
         ads_label: "ADS sensitivity multiplier",
         fov_default: 100.0,
+        rpm_default: 750.0,
         note: "Black Ops 7, Black Ops 6, Warzone and Modern Warfare all use the same scale.",
     },
     BuiltIn {
@@ -52,6 +55,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: true,
         ads_label: "Scoped sensitivity multiplier",
         fov_default: 103.0,
+        rpm_default: 585.0,
         note: "Right button is aim down sights or scope for most guns.",
     },
     BuiltIn {
@@ -66,6 +70,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: false,
         ads_label: "Zoom sensitivity ratio",
         fov_default: 106.0,
+        rpm_default: 600.0,
         note: "Right button is a scope only on some guns, so it isn't treated as aiming down sights.",
     },
     BuiltIn {
@@ -80,6 +85,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: true,
         ads_label: "ADS multiplier (1x scope)",
         fov_default: 106.0,
+        rpm_default: 600.0,
         note: "",
     },
     BuiltIn {
@@ -94,6 +100,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: false,
         ads_label: "Relative aim sensitivity while zoomed (as a fraction)",
         fov_default: 103.0,
+        rpm_default: 0.0,
         note: "Right button is a hero ability for most heroes.",
     },
     BuiltIn {
@@ -108,6 +115,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: true,
         ads_label: "Targeting sensitivity (as a fraction: 45% = 0.45)",
         fov_default: 103.0,
+        rpm_default: 330.0,
         note: "Type the X-axis value as a percentage: 6.5 for 6.5%.",
     },
     BuiltIn {
@@ -122,6 +130,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: false,
         ads_label: "Zoom multiplier",
         fov_default: 103.0,
+        rpm_default: 0.0,
         note: "Right button is a hero ability for most heroes.",
     },
 ];
@@ -151,10 +160,32 @@ pub fn never_a_game(title: &str, class: &str) -> bool {
     NOT_GAME_TITLE_ENDS.iter().any(|e| t.ends_with(e))
 }
 
+/// Lower case, without ® ™ ©, and with every kind of space (a no-break
+/// space too) as one plain space, so "Call of Duty®" matches "call of duty".
+pub fn normalise(s: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in s.chars() {
+        if matches!(ch, '®' | '™' | '©') {
+            continue;
+        }
+        if ch.is_whitespace() || ch == '\u{200b}' {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.extend(ch.to_lowercase());
+    }
+    out
+}
+
 /// Does a window title match a comma-separated list of title texts?
 pub fn title_matches(title: &str, list: &str) -> bool {
-    let t = title.to_lowercase();
-    list.split(',').map(|s| s.trim().to_lowercase()).any(|s| !s.is_empty() && t.contains(&s))
+    let t = normalise(title);
+    list.split(',').map(normalise).any(|s| !s.is_empty() && t.contains(&s))
 }
 
 /// cm of mouse travel for a full 360° turn.
@@ -173,6 +204,8 @@ mod tests {
     #[test]
     fn matching() {
         assert!(title_matches("Call of Duty® HQ", "Call of Duty"));
+        assert!(title_matches("Call\u{a0}of\u{a0}Duty®: Black Ops 7", "Call of Duty"));
+        assert!(title_matches("CALL OF DUTY", "call  of duty"));
         assert!(title_matches("VALORANT  ", "valorant"));
         assert!(title_matches("Marvel Rivals", "Marvel Rivals, Marvel-Win64"));
         assert!(!title_matches("Notepad", " , "));

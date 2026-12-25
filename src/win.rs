@@ -188,6 +188,9 @@ struct App {
     check: Option<Box<MouseCheck>>,
     /// the known game whose window is in front, if any
     game_in_front: Option<GameProfile>,
+    /// windows seen in front lately (for setting up a game in the window)
+    recent: Vec<store::RecentWindow>,
+    front: (String, String),
     /// message Explorer sends when the taskbar comes back after a restart
     taskbar_msg: u32,
 }
@@ -251,6 +254,7 @@ fn start_session(auto: bool) {
     hdr.insert("fov".to_string(), fmt(game.fov));
     hdr.insert("yaw".to_string(), game.yaw.to_string());
     hdr.insert("right_ads".to_string(), if game.right_ads { "1" } else { "0" }.to_string());
+    hdr.insert("rpm".to_string(), fmt(game.rpm));
     hdr.insert("title".to_string(), game.titles.clone());
     hdr.insert("background".to_string(), "1".to_string());
     let writer = match rec::Writer::create(&path, &hdr) {
@@ -324,6 +328,9 @@ fn write_status(force: bool) {
     let game = a.cur_flags & rec::FOCUS != 0;
     let mut st = Status { game_in_front: game, updated_unix: store::unix_now(), ..Default::default() };
     st.game = a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default();
+    st.front_title = a.front.0.clone();
+    st.front_class = a.front.1.clone();
+    st.recent = a.recent.clone();
     if let Some(sess) = &a.session {
         st.state = "recording".into();
         st.game = sess.game.name.clone();
@@ -342,7 +349,7 @@ fn write_status(force: bool) {
     } else {
         st.state = "idle".into();
     }
-    let key = format!("{}{}{}{}", st.state, st.game_in_front, st.secs, st.game);
+    let key = format!("{}{}{}{}{}", st.state, st.game_in_front, st.secs, st.game, st.front_title);
     if force || key != a.last_status || a.tick % 8 == 0 {
         a.last_status = key;
         store::write_status(&a.base, &st);
@@ -369,6 +376,21 @@ fn on_timer() {
         class = String::from_utf16_lossy(&cb[..n.max(0) as usize]);
     }
     a.game_in_front = a.cfg.match_window(&title, &class).cloned();
+    // remember what came to the front, so the window can show why a game was or wasn't recognised
+    let short: String = title.chars().take(120).collect();
+    if (short.clone(), class.clone()) != a.front && !short.trim().is_empty() && !short.starts_with("Aim Lens") {
+        let rw = store::RecentWindow { title: short.clone(), class: class.clone(), game: a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default(), ignored: games::never_a_game(&title, &class) };
+        a.recent.retain(|w| !(w.title == rw.title && w.class == rw.class));
+        if !rw.game.is_empty() {
+            log(&format!("{} came to the front (window class {})", rw.game, class));
+        }
+        a.recent.insert(0, rw);
+        a.recent.truncate(12);
+    }
+    // the window itself doesn't count: show the last other window
+    if !short.trim().is_empty() && !short.starts_with("Aim Lens") {
+        a.front = (short, class.clone());
+    }
     // while recording, "in front" means the game being recorded is in front
     let is_game = match &a.session {
         Some(sess) => {
@@ -603,7 +625,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         let a = Box::new(App {
             hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
             qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, check: None,
-            game_in_front: None, taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
+            game_in_front: None, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
         });
         APP = Box::into_raw(a);
         let cls = wide("AimLensMain");

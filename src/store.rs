@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the analysis changes, so cached results are rebuilt.
-pub const ANALYSIS_VERSION: u32 = 5;
+pub const ANALYSIS_VERSION: u32 = 6;
 
 // ---------------------------------------------------------------- settings
 
@@ -30,6 +30,8 @@ pub struct GameProfile {
     pub fov: f64,
     /// holding the right button aims down sights
     pub right_ads: bool,
+    /// fire rate of the main weapon, rounds per minute (0 = one round per click)
+    pub rpm: f64,
     /// recognised automatically
     pub enabled: bool,
 }
@@ -45,6 +47,7 @@ impl GameProfile {
             ads: 1.0,
             fov: g.fov_default,
             right_ads: g.right_ads,
+            rpm: g.rpm_default,
             enabled: true,
         }
     }
@@ -62,6 +65,7 @@ impl GameProfile {
         s.yaw = self.yaw;
         s.ads = if self.right_ads { self.ads } else { 1.0 };
         s.right_ads = self.right_ads;
+        s.rpm = self.rpm;
         s
     }
     /// (min, max) for the sensitivity slider
@@ -128,7 +132,7 @@ impl Config {
                         if games::builtin(id).is_some() || !id.starts_with("custom") {
                             continue;
                         }
-                        c.games.push(GameProfile { id: id.to_string(), name: id.to_string(), titles: String::new(), yaw: 0.0066, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, enabled: true });
+                        c.games.push(GameProfile { id: id.to_string(), name: id.to_string(), titles: String::new(), yaw: 0.0066, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, rpm: 600.0, enabled: true });
                     }
                     let custom = games::builtin(id).is_none();
                     let g = c.games.iter_mut().find(|g| g.id == id).unwrap();
@@ -138,6 +142,7 @@ impl Config {
                         "ads" => g.ads = v.parse().unwrap_or(g.ads),
                         "fov" => g.fov = v.parse().unwrap_or(g.fov),
                         "right_ads" => g.right_ads = parse_bool(v),
+                        "rpm" => g.rpm = v.parse::<f64>().ok().filter(|r| r.is_finite() && *r >= 0.0).unwrap_or(g.rpm),
                         "titles" => g.titles = v.to_string(),
                         "name" if custom => g.name = v.to_string(),
                         "yaw" if custom => g.yaw = v.parse::<f64>().ok().filter(|y| *y > 0.0 && y.is_finite()).unwrap_or(g.yaw),
@@ -172,6 +177,7 @@ impl Config {
             one(&mut s, "ads", format!("{}", g.ads));
             one(&mut s, "fov", format!("{}", g.fov));
             one(&mut s, "right_ads", (g.right_ads as u8).to_string());
+            one(&mut s, "rpm", format!("{}", g.rpm));
             one(&mut s, "titles", g.titles.clone());
         }
         s
@@ -209,7 +215,7 @@ impl Config {
             n += 1;
         }
         let id = format!("custom{n}");
-        self.games.push(GameProfile { id: id.clone(), name: format!("My game {n}"), titles: String::new(), yaw: 0.022, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, enabled: true });
+        self.games.push(GameProfile { id: id.clone(), name: format!("My game {n}"), titles: String::new(), yaw: 0.022, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, rpm: 600.0, enabled: true });
         id
     }
 }
@@ -263,6 +269,24 @@ pub struct Status {
     /// the game being recorded, or the one in front
     #[serde(default)]
     pub game: String,
+    /// the window in front now: title and class name
+    #[serde(default)]
+    pub front_title: String,
+    #[serde(default)]
+    pub front_class: String,
+    /// windows seen in front lately, newest first, to help set up a game
+    #[serde(default)]
+    pub recent: Vec<RecentWindow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RecentWindow {
+    pub title: String,
+    pub class: String,
+    /// the game it was recognised as, or empty
+    pub game: String,
+    /// skipped on purpose (browser, chat app, File Explorer)
+    pub ignored: bool,
 }
 
 pub fn unix_now() -> u64 {
@@ -332,6 +356,14 @@ pub struct SessionData {
     pub landings: Vec<f32>,
     pub settles: Vec<f32>,
     pub shots: usize,
+    #[serde(default)]
+    pub rounds: usize,
+    #[serde(default)]
+    pub rounds_moving_pct: f64,
+    #[serde(default)]
+    pub round_miss_pct: f64,
+    #[serde(default)]
+    pub rpm: f64,
     pub taps: usize,
     pub holds: usize,
     pub rclicks: usize,
@@ -360,6 +392,9 @@ pub struct SessionMeta {
     /// accuracy the game itself showed for this session, in %, typed in by the user
     #[serde(default)]
     pub accuracy: Option<f64>,
+    /// fire rate the user set for this session (rounds per minute)
+    #[serde(default)]
+    pub rpm: Option<f64>,
     pub dpi: Option<f64>,
     pub sens: Option<f64>,
     pub ads: Option<f64>,
@@ -456,6 +491,8 @@ pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> 
         }
     };
     set.ads = if set.right_ads { meta.ads.unwrap_or_else(|| r.get_f64("ads", 1.0)) } else { 1.0 };
+    // fire rate: the session's own, then the file's, then the game's current setting
+    set.rpm = meta.rpm.unwrap_or_else(|| r.get_f64("rpm", cfg.game(&game_id).map(|g| g.rpm).unwrap_or(0.0)));
     set.background = match r.header.get("background") {
         Some(v) => v == "1",
         None => !r.get("title").trim().is_empty(),
@@ -537,6 +574,10 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
         landings: judged.iter().step_by(step).map(|f| f.landing_pct as f32).collect(),
         settles: judged.iter().step_by(step).map(|f| f.settle_ms as f32).collect(),
         shots: sm.clicks,
+        rounds: sm.rounds,
+        rounds_moving_pct: sm.rounds_moving_pct,
+        round_miss_pct: sm.round_miss_pct,
+        rpm: set.rpm,
         taps: sm.taps,
         holds: sm.holds,
         rclicks: sm.rclicks,

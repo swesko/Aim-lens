@@ -1,4 +1,4 @@
-Aim Lens 2.2
+Aim Lens 2.3
 ============
 
 Two files that go in the same folder:
@@ -9,6 +9,22 @@ Two files that go in the same folder:
   AimLensStudio.exe  the window (6 MB): sessions, comparisons, trends, aim tests,
                      mouse checks, settings and the log. Open it when you want to
                      look at your aim, close it while you play.
+
+What's new in 2.3
+-----------------
+- Held fire counts as rounds. Each game has a fire rate (rounds per minute)
+  for your main weapon: Call of Duty 750, Valorant 585, Counter-Strike 2 600,
+  Apex 600, Fortnite 330. Holding the trigger for one second at 600 counts as
+  11 rounds. Set it to 0 for semi-automatic weapons (one round per click).
+  Change it under Settings > Games > Set up, or per session with Edit.
+- Game not recognised? The header now shows the last window that was in front,
+  and Settings has "Windows seen in front": bring the game to the front for a
+  few seconds, come back, find its window in the list and pick the game under
+  "This is…". Aim Lens adds that window title to the game.
+- Window titles with ®, ™ or special spaces now match ("Call of Duty®").
+- Note: while you look at the Aim Lens window, the game isn't in front, so the
+  header says "Waiting". A recording shows "Recording" while the game is in
+  front, and stops 90 seconds after you leave the game.
 
 What's new in 2.2
 -----------------
@@ -114,5 +130,5 @@ sessions\*.aimrec           recordings; *.json next to them = saved results, nam
 reports\*.html              printable reports (the Full report button)
 mousecheck.txt, mousecheck_history.csv, aimtest_history.csv, status.json
 
-Source code: aim-lens-2.2-source.zip, and the Aim-lens repository on GitHub. Build with Rust: cargo build --release
+Source code: aim-lens-2.3-source.zip, and the Aim-lens repository on GitHub. Build with Rust: cargo build --release
 (Windows target: x86_64-pc-windows-gnu or msvc).
