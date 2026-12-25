@@ -28,11 +28,23 @@ pub struct Settings {
     /// Holding the right button aims down sights in this game. When it
     /// doesn't (CS2, Overwatch), right-button time is treated as normal aim.
     pub right_ads: bool,
+    /// Rounds per minute while the left button is held; 0 = one shot a click.
+    pub rpm: f64,
+}
+
+/// Shots fired by holding the trigger this long: the first one at once, then
+/// one more each time the weapon's fire rate allows it.
+pub fn shots_in_hold(held_ms: f64, rpm: f64) -> u64 {
+    if rpm > 0.0 && held_ms > 0.0 {
+        1 + (held_ms * rpm / 60_000.0) as u64
+    } else {
+        1
+    }
 }
 
 impl Settings {
     pub fn new(dpi: f64, sens: f64, fov: f64) -> Settings {
-        Settings { dpi, sens, fov, yaw: COD_YAW, background: false, checked_hz: 0.0, checked_steady: 0.0, checked_date: 0.0, ads: 1.0, right_ads: true }
+        Settings { dpi, sens, fov, yaw: COD_YAW, background: false, checked_hz: 0.0, checked_steady: 0.0, checked_date: 0.0, ads: 1.0, right_ads: true, rpm: 0.0 }
     }
     pub fn mm_per_deg(&self) -> f64 {
         25.4 / (self.deg_per_count() * self.dpi.max(1.0))
@@ -146,7 +158,12 @@ pub struct Summary {
     pub n_big_turns: usize,
 
     // shots
+    /// trigger pulls: presses of the left button, held or not
     pub clicks: usize,
+    /// shots fired, estimated from how long each press was held
+    pub shots: u64,
+    /// of those, fired in sprays (presses of 200 ms or more)
+    pub spray_shots: u64,
     pub taps: usize,
     pub holds: usize,
     pub click_ctx: [u64; 4],
@@ -558,39 +575,47 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
         sm.used_cursor_filter = true;
         aim.retain(|e| e.flags & rec::CURSOR_VISIBLE == 0);
     }
+    // A press belongs to the aiming when it started there. Its release is
+    // looked up among all events: when a menu opens or the game loses the
+    // front mid-press, the release is not an aiming event, and pairing the
+    // press with a later one would make it look held for minutes.
+    let kept = |e: &Ev| (!sm.used_focus_filter || e.flags & rec::FOCUS != 0) && (!sm.used_cursor_filter || e.flags & rec::CURSOR_VISIBLE == 0);
+    let held = |down_flag: u8, up_flag: u8| -> Vec<(u64, u64)> {
+        let mut v = Vec::new();
+        let mut down: Option<(u64, bool)> = None;
+        for e in &dev_evs {
+            if e.flags & down_flag != 0 {
+                down = Some((e.t_us, kept(e)));
+            }
+            if e.flags & up_flag != 0 {
+                if let Some((d, true)) = down.take() {
+                    v.push((d, e.t_us));
+                }
+            }
+        }
+        v
+    };
+    let shots = held(rec::L_DOWN, rec::L_UP); // (down_us, up_us)
+    let ads_holds = held(rec::R_DOWN, rec::R_UP);
 
     sm.signal_throttled = set.background && sm.poll_hz_nominal <= 250.0;
     let dpc = set.deg_per_count();
     let win = ((2.0 * nominal / 1000.0).ceil() as usize).max(8);
     // ---------- buttons over time ----------
     // left held = firing (recoil control), right held = aiming down sights
-    let mut l_iv: Vec<(i64, i64)> = Vec::new();
-    let mut r_iv: Vec<(i64, i64)> = Vec::new();
+    let to_ms = |v: &[(u64, u64)]| -> Vec<(i64, i64)> { v.iter().map(|&(d, u)| ((d / 1000) as i64, (u / 1000) as i64)).collect() };
+    let l_iv = to_ms(&shots);
+    let mut r_iv = to_ms(&ads_holds);
     let mut presses: Vec<i64> = Vec::new();
     let mut r_presses: Vec<i64> = Vec::new();
-    {
-        let (mut ld, mut rd): (Option<i64>, Option<i64>) = (None, None);
-        for e in &aim {
-            let t = (e.t_us / 1000) as i64;
-            if e.flags & rec::L_DOWN != 0 {
-                ld = Some(t);
-                presses.push(t);
-            }
-            if e.flags & rec::L_UP != 0 {
-                if let Some(d) = ld.take() {
-                    l_iv.push((d, t));
-                }
-            }
-            if e.flags & rec::R_DOWN != 0 {
-                rd = Some(t);
-                r_presses.push(t);
-                sm.rclicks += 1;
-            }
-            if e.flags & rec::R_UP != 0 {
-                if let Some(d) = rd.take() {
-                    r_iv.push((d, t));
-                }
-            }
+    for e in &aim {
+        let t = (e.t_us / 1000) as i64;
+        if e.flags & rec::L_DOWN != 0 {
+            presses.push(t);
+        }
+        if e.flags & rec::R_DOWN != 0 {
+            r_presses.push(t);
+            sm.rclicks += 1;
         }
     }
     let inside = |iv: &Vec<(i64, i64)>, t: i64| -> bool {
@@ -701,34 +726,25 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
         (x * x + y * y).sqrt()
     };
     let _ = pos_at;
-    // pair downs and ups
-    let mut shots: Vec<(u64, u64)> = Vec::new(); // (down_us, up_us)
-    let mut down: Option<u64> = None;
-    for e in &aim {
-        if e.flags & rec::L_DOWN != 0 {
-            down = Some(e.t_us);
-        }
-        if e.flags & rec::L_UP != 0 {
-            if let Some(d) = down.take() {
-                shots.push((d, e.t_us));
-            }
-        }
-    }
     sm.clicks = shots.len();
     let mut side_rates = Vec::new();
     for (idx, &(d, u)) in shots.iter().enumerate() {
         let tm = d as f64 / 1000.0;
         let held = (u - d) as f64 / 1000.0;
+        let fired = shots_in_hold(held, set.rpm);
+        sm.shots += fired;
         if held < 200.0 {
             sm.taps += 1;
         } else {
             sm.holds += 1;
+            sm.spray_shots += fired;
             // side-to-side wobble while spraying
             let mut path = 0.0;
             let mut net = 0.0;
             for e in aim.iter().filter(|e| e.t_us > d && e.t_us <= u) {
-                path += (e.dx as f64 * dpc).abs();
-                net += e.dx as f64 * dpc;
+                let sc = if inside(&r_iv, (e.t_us / 1000) as i64) { dpc * ads_mult } else { dpc };
+                path += (e.dx as f64 * sc).abs();
+                net += e.dx as f64 * sc;
             }
             side_rates.push((path - net.abs()) / (held / 1000.0));
         }
@@ -819,9 +835,9 @@ pub fn verdicts(sm: &Summary, set: &Settings) -> Vec<Finding> {
         } else if set.checked_hz > 0.0 {
             v.push(Finding {
                 level: Level::Problem,
-                title: "Your mouse only reports 125 times a second".into(),
+                title: format!("Your mouse only reports {} times a second", f0(snap_rate(set.checked_hz))),
                 text: format!(
-                    "The mouse check measured about {} Hz. On a 240 Hz screen the crosshair then moves only every second frame, which looks and feels juddery. Set the polling rate (sometimes called report rate) to 1000 Hz in your mouse software, then run the mouse check again.",
+                    "The mouse check measured about {} Hz. On a fast screen (240 Hz) the crosshair then can't move smoothly on every frame, which can look and feel juddery. Set the polling rate (sometimes called report rate) to 1000 Hz in your mouse software, then run the mouse check again.",
                     f0(set.checked_hz)
                 ),
             });
@@ -955,7 +971,7 @@ pub fn verdicts(sm: &Summary, set: &Settings) -> Vec<Finding> {
             v.push(Finding {
                 level: Level::Watch,
                 title: "Many shots fired before the crosshair stopped".into(),
-                text: format!("{}% of your shots went off while the crosshair was still flicking fast, or (for single shots) still correcting. That is a timing habit, not your settings: those shots often miss. Practising a short pause on target helps more than changing sensitivity.", f0(sm.moving_shot_pct)),
+                text: format!("{}% of the times you pressed fire, the crosshair was still flicking fast, or (for single shots) still correcting. That is a timing habit, not your settings: those shots often miss. Practising a short pause on target helps more than changing sensitivity.", f0(sm.moving_shot_pct)),
             });
         }
         if sm.taps >= 20 && sm.reaim_pct > 25.0 {
@@ -983,6 +999,54 @@ mod tests {
         s.findings.iter().map(|f| format!("{:?}: {}", f.level, f.title)).collect::<Vec<_>>().join(" | ")
     }
 
+    fn ev(ms: u64, dx: i16, flags: u8) -> Ev {
+        Ev { t_us: ms * 1000, dx, dy: 0, flags: flags | rec::FOCUS, dev: 0 }
+    }
+    #[test]
+    fn held_trigger_counts_as_many_shots() {
+        assert_eq!(shots_in_hold(1000.0, 0.0), 1);
+        assert_eq!(shots_in_hold(50.0, 600.0), 1);
+        assert_eq!(shots_in_hold(1000.0, 600.0), 11);
+        // one tap and one spray of a second
+        let mut evs = vec![ev(100, 1, 0), ev(1000, 0, rec::L_DOWN), ev(1050, 0, rec::L_UP), ev(2000, 0, rec::L_DOWN), ev(3000, 0, rec::L_UP)];
+        let mut set = Settings::new(800.0, 6.0, 100.0);
+        let s = analyze(&evs, &set);
+        assert_eq!((s.clicks, s.shots), (2, 2));
+        set.rpm = 600.0;
+        let s = analyze(&evs, &set);
+        assert_eq!((s.clicks, s.taps, s.holds, s.shots, s.spray_shots), (2, 1, 1, 12, 11));
+        // the game loses the front mid-spray, then a click minutes later is
+        // released in the game: that isn't a spray lasting minutes
+        evs.push(ev(4000, 0, rec::L_DOWN));
+        evs.push(Ev { flags: rec::L_UP, ..ev(4500, 0, 0) });
+        evs.push(Ev { flags: rec::L_DOWN, ..ev(200_000, 0, 0) });
+        evs.push(ev(200_080, 0, rec::L_UP));
+        let s = analyze(&evs, &set);
+        assert_eq!((s.clicks, s.shots), (3, 18));
+    }
+    #[test]
+    fn spray_wobble_uses_the_ads_multiplier() {
+        let mut evs = vec![ev(0, 1, 0)];
+        for (r_down, t0) in [(true, 1000u64), (false, 5000)] {
+            if r_down {
+                evs.push(ev(t0 - 100, 0, rec::R_DOWN));
+            }
+            evs.push(ev(t0, 0, rec::L_DOWN));
+            for k in 1..100u64 {
+                evs.push(ev(t0 + k * 10, if k % 2 == 0 { 5 } else { -5 }, 0));
+            }
+            evs.push(ev(t0 + 1000, 0, rec::L_UP));
+            if r_down {
+                evs.push(ev(t0 + 1100, 0, rec::R_UP));
+            }
+        }
+        let mut set = Settings::new(800.0, 6.0, 100.0);
+        let whole = analyze(&evs, &set).spray_side_dps;
+        set.ads = 0.5;
+        // one of the two sprays is aimed down sights: their middle is 75 %
+        let half = analyze(&evs, &set).spray_side_dps;
+        assert!((half / whole - 0.75).abs() < 1e-6, "{half} {whole}");
+    }
     #[test]
     fn debug_all() {
         for p in [synth::Profile::good(), synth::Profile::high_sens(), synth::Profile::low_sens(), synth::Profile::shaky()] {

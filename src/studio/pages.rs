@@ -131,13 +131,20 @@ fn header(st: &mut Studio, ui: &mut Ui) {
                     ),
                     CRIT,
                 ),
-                "waiting" => (if s.game.is_empty() { "Waiting for a game".to_string() } else { format!("{} in front", s.game) }, GOOD),
+                _ if old_recorder(&s) => ("The old recorder is still running: quit it in the tray, then open Aim Lens again".to_string(), CRIT),
+                "waiting" if s.paused => ("Stopped by you. Auto-record is back once you leave the game for 90 s".to_string(), S4),
+                "waiting" if !s.game.is_empty() => (format!("{} in front", s.game), GOOD),
+                "waiting" if !s.open_game.is_empty() => (format!("{} is open: recording starts when you go back to it", s.open_game), GOOD),
+                "waiting" => ("No game found yet".to_string(), S1),
                 "aimtest" => ("Aim test running".to_string(), S4),
                 "check" => ("Mouse check running".to_string(), S4),
                 _ => ("Not recording".to_string(), S1),
             }
         };
         pill(ui, &text, col);
+        if alive && s.state == "waiting" && s.game.is_empty() && s.open_game.is_empty() && !s.unknown.is_empty() && !old_recorder(&s) && ui.small_button("Game running?").on_hover_text("If your game is open but Aim Lens doesn't see it, point it out under Settings").clicked() {
+            st.tab = Tab::Settings;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let busy = matches!(s.state.as_str(), "aimtest" | "check");
             if ui.add_enabled(!busy && s.state != "recording", egui::Button::new("Aim test")).on_hover_text("Three blind rounds at your sensitivity, 15% lower and 15% higher. Not while a game is open.").clicked() {
@@ -159,6 +166,30 @@ fn header(st: &mut Studio, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// A recorder from another version is still in the tray (it says no version before 2.3).
+fn old_recorder(s: &store::Status) -> bool {
+    s.version != env!("CARGO_PKG_VERSION")
+}
+
+/// Adds or removes a session on the Compare page, which holds up to 6.
+fn set_compare(st: &mut Studio, stem: &str, on: bool) {
+    if !on {
+        st.compare.remove(stem);
+    } else if st.compare.len() < 6 {
+        st.compare.insert(stem.to_string());
+    } else {
+        st.toast("Compare holds up to 6 sessions. Untick one first.");
+    }
+}
+
+fn shots_note(d: &SessionData) -> String {
+    if d.rpm > 0.0 {
+        format!("{} shots (est.) · {} sprays", d.shots, d.holds)
+    } else {
+        format!("{} clicks · {} held", d.pulls, d.holds)
+    }
 }
 
 fn nav(st: &mut Studio, ui: &mut Ui) {
@@ -272,11 +303,7 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
             }
             let in_cmp = st.compare.contains(&cur.stem);
             if ui.button(if in_cmp { "Remove from compare" } else { "Add to compare" }).clicked() {
-                if in_cmp {
-                    st.compare.remove(&cur.stem);
-                } else {
-                    st.compare.insert(cur.stem.clone());
-                }
+                set_compare(st, &cur.stem, !in_cmp);
             }
             // quick switch between sessions
             let labels: Vec<(String, String)> = st.sessions.iter().map(|e| (e.stem.clone(), e.label())).collect();
@@ -291,6 +318,10 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
     });
     let Some(d) = cur.meta.data.clone() else {
         ui.add_space(8.0);
+        if let Some(why) = st.failed.get(&cur.stem) {
+            ui.label(format!("This session can't be shown. {why}"));
+            return;
+        }
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new());
             ui.label("Analysing this session…");
@@ -302,7 +333,7 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         ui.label(RichText::new(&cur.meta.note).italics().color(INK2));
     }
     if let Some(acc) = cur.meta.accuracy {
-        ui.label(small(format!("In-game accuracy you entered: {acc:.1}%. Aim Lens estimates {:.0}% of shots missed.", d.probable_miss_pct)));
+        ui.label(small(format!("In-game accuracy you entered: {acc:.1}%. Aim Lens estimates that {:.0}% of trigger pulls missed.", d.probable_miss_pct)));
     }
     ui.add_space(10.0);
 
@@ -315,7 +346,11 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         let wt = if d.shake_head_pct > 60.0 { CRIT } else if d.shake_head_pct > 35.0 { WARN } else { GOOD };
         kpi(&mut c[1], "Hand wobble (slow hip-fire aim)", &format!("{:.2} mm", d.shake_mm), &format!("crosshair {:.2}° · {:.0}% of a head at 30 m", d.shake_deg, d.shake_head_pct), Some(wt));
         let mt = if d.moving_shot_pct > 30.0 { WARN } else { GOOD };
-        kpi(&mut c[2], "Fired while still moving", &format!("{:.0}%", d.moving_shot_pct), &format!("{} shots · {} sprays", d.shots, d.holds), Some(mt));
+        let _ = kpi_r(&mut c[2], "Fired while still moving", &format!("{:.0}%", d.moving_shot_pct), &shots_note(&d), Some(mt)).on_hover_text(if d.rpm > 0.0 {
+            format!("Share of trigger pulls. You pulled the trigger {} times and held it {} times; at {:.0} rounds per minute that is about {} shots. Set your weapon's fire rate under Settings, or for this session under Session settings.", d.pulls, d.holds, d.rpm, d.shots)
+        } else {
+            "Share of trigger pulls. No fire rate is set for this game, so each click counts as one shot.".to_string()
+        });
         kpi(&mut c[3], "Settle after a flick", &format!("{:.0} ms", d.median_settle_ms), &format!("typical flick {:.0}°", d.median_flick_deg), None);
         let (sig, note, t) = match store::read_mouse_check(&st.base) {
             Some((hz, steady, _)) if d.signal_throttled => (format!("{:.0} Hz", hz), format!("mouse check · {:.0}% on time", steady), if hz <= 125.0 { CRIT } else { GOOD }),
@@ -340,7 +375,7 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
             let vals: Vec<f64> = d.landing_bins.iter().map(|&n| if tot > 0 { n as f64 * 100.0 / tot as f64 } else { 0.0 }).collect();
             bars(ui, "landing", &LANDING_LABELS, &vals, &landing_colors(), 230.0, "%");
         });
-        card(&mut c[1], "What the crosshair was doing when you fired", "Held (spray) shots only count as moving when they start mid-flick.", |ui| {
+        card(&mut c[1], "What the crosshair was doing when you fired", "Share of trigger pulls. A spray is judged by the moment it starts.", |ui| {
             let tot: u64 = d.click_ctx.iter().sum();
             let vals: Vec<f64> = d.click_ctx.iter().map(|&n| if tot > 0 { n as f64 * 100.0 / tot as f64 } else { 0.0 }).collect();
             bars(ui, "ctx", &CTX_LABELS, &vals, &[S1, S3, CRIT, WARN], 230.0, "%");
@@ -353,7 +388,7 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label("Sensitivity");
             let mut s = d.sens * st.try_mult;
-            if ui.add(egui::Slider::new(&mut s, (d.sens * 0.5)..=(d.sens * 1.5)).step_by(0.05).fixed_decimals(2)).changed() {
+            if ui.add(egui::Slider::new(&mut s, (d.sens * 0.5)..=(d.sens * 1.5)).fixed_decimals(if d.sens < 1.0 { 3 } else { 2 })).changed() {
                 st.try_mult = (s / d.sens).clamp(0.5, 1.5);
             }
             if ui.small_button("back to mine").clicked() {
@@ -416,6 +451,7 @@ fn start_edit(st: &mut Studio, e: &SessionEntry) {
         dpi: if d.dpi > 0.0 { d.dpi } else { st.cfg.dpi },
         sens: if d.sens > 0.0 { d.sens } else { g.sens },
         ads: if d.ads > 0.0 { d.ads } else { g.ads },
+        rpm: if e.meta.data.is_some() { d.rpm } else { g.rpm },
         has_acc: e.meta.accuracy.is_some(),
         accuracy: e.meta.accuracy.unwrap_or(20.0),
     });
@@ -429,6 +465,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.add_enabled(st.working.is_none(), egui::Button::new("Analyse all again")).clicked() {
                 let all = st.sessions.clone();
+                st.failed.clear();
                 st.analyse(all);
             }
             // sessions whose settings differ from their game's current settings
@@ -439,7 +476,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 .filter(|e| in_filter(st, e))
                 .filter(|e| {
                     e.meta.data.as_ref().map(|d| match cfg.game(&game_id_of(d)) {
-                        Some(g) => (d.sens - g.sens).abs() > 1e-6 || (d.dpi - cfg.dpi).abs() > 1e-6 || (g.right_ads && (d.ads - g.ads).abs() > 1e-6),
+                        Some(g) => (d.sens - g.sens).abs() > 1e-6 || (d.dpi - cfg.dpi).abs() > 1e-6 || (g.right_ads && (d.ads - g.ads).abs() > 1e-6) || (d.rpm - g.rpm).abs() > 1e-6,
                         None => false,
                     }).unwrap_or(false)
                 })
@@ -448,7 +485,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
             if !wrong.is_empty()
                 && ui
                     .add_enabled(st.working.is_none(), egui::Button::new(format!("Use my settings for all ({})", wrong.len())))
-                    .on_hover_text(format!("Re-analyses these sessions with DPI {} and each game's sensitivity and ADS from Settings. Only do this if they were played with those settings.", cfg.dpi))
+                    .on_hover_text(format!("Re-analyses these sessions with DPI {} and each game's sensitivity, ADS and fire rate from Settings. Only do this if they were played with those settings.", cfg.dpi))
                     .clicked()
             {
                 for e in &wrong {
@@ -458,6 +495,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                     m.dpi = Some(cfg.dpi);
                     m.sens = Some(g.sens);
                     m.ads = Some(g.ads);
+                    m.rpm = Some(g.rpm);
                     store::save_meta(&e.rec, &m);
                 }
                 store::log(&st.base, "window", &format!("applied current settings to {} sessions", wrong.len()));
@@ -517,6 +555,12 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                     ui.add(egui::Slider::new(&mut ed.ads, 0.05..=2.0).step_by(0.01).fixed_decimals(2));
                     ui.end_row();
                 }
+                ui.label("Weapon fire rate");
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut ed.rpm, 0.0..=1500.0).step_by(1.0).fixed_decimals(0));
+                    ui.label(small("rounds per minute while you hold the button; 0 = one shot per click"));
+                });
+                ui.end_row();
                 edit_yaw = yaw;
             });
             ui.label(small(format!("{:.1} cm per 360° at these settings", cm_per_360(ed.dpi, ed.sens, edit_yaw))));
@@ -545,20 +589,27 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 m.accuracy = if ed.has_acc { Some((ed.accuracy * 10.0).round() / 10.0) } else { None };
                 // analyse again only when something that changes the numbers changed
                 let d = m.data.clone().unwrap_or_default();
+                let rpm_same = m.data.is_some() && (d.rpm - ed.rpm).abs() < 1e-9;
                 let same = m.game.clone().unwrap_or_else(|| game_id_of(&d)) == ed.game
                     && (d.dpi - ed.dpi).abs() < 1e-9
                     && (d.sens - ed.sens).abs() < 1e-9
                     && (d.ads - ed.ads).abs() < 1e-9
+                    && rpm_same
                     && m.data.is_some();
                 if !same {
                     m.game = Some(ed.game.clone());
                     m.dpi = Some(ed.dpi);
                     m.sens = Some(ed.sens);
                     m.ads = Some(ed.ads);
+                    // left alone, it keeps following the game's setting
+                    if !rpm_same {
+                        m.rpm = Some(ed.rpm);
+                    }
                     m.data = None;
+                    st.failed.remove(&ed.stem);
                 }
                 store::save_meta(&e.rec, &m);
-                store::log(&st.base, "window", &format!("session {} saved: {}, DPI {}, sens {:.3}, ADS {:.2}, in-game accuracy {}", e.stem, ed.game, ed.dpi, ed.sens, ed.ads, m.accuracy.map(|a| format!("{a}%")).unwrap_or_else(|| "not given".into())));
+                store::log(&st.base, "window", &format!("session {} saved: {}, DPI {}, sens {:.3}, ADS {:.2}, {:.0} rounds per minute, in-game accuracy {}", e.stem, ed.game, ed.dpi, ed.sens, ed.ads, ed.rpm, m.accuracy.map(|a| format!("{a}%")).unwrap_or_else(|| "not given".into())));
                 st.reload();
                 if !same {
                     if let Some(e2) = st.entry(&ed.stem).cloned() {
@@ -589,7 +640,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
         return;
     }
     card(ui, "", "", |ui| {
-        let recording = st.status.as_ref().filter(|s| s.state == "recording").map(|s| s.file.clone()).unwrap_or_default();
+        let recording = st.recording_now().unwrap_or_default();
         egui::Grid::new("sessions").num_columns(14).striped(true).spacing(vec2(16.0, 8.0)).min_col_width(20.0).show(ui, |ui| {
             for h in ["", "Session", "Game", "Min", "Sens", "ADS", "Past", "Short", "Close", "Wobble", "Fired moving", "Shots", "In-game acc.", ""] {
                 ui.label(RichText::new(h).size(12.5).color(INK2));
@@ -598,11 +649,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
             for e in &rows {
                 let mut on = st.compare.contains(&e.stem);
                 if ui.checkbox(&mut on, "").on_hover_text("Compare").changed() {
-                    if on {
-                        st.compare.insert(e.stem.clone());
-                    } else {
-                        st.compare.remove(&e.stem);
-                    }
+                    set_compare(st, &e.stem, on);
                 }
                 let sel = st.current.as_deref() == Some(&e.stem);
                 if ui.add(egui::Button::new(RichText::new(e.label()).color(if sel { S1 } else { INK })).frame(false)).on_hover_text(if e.meta.note.is_empty() { "Open" } else { &e.meta.note }).clicked() {
@@ -626,11 +673,14 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                         ui.label(format!("{:.0}%", d.clean_pct));
                         ui.label(RichText::new(format!("{:.2} mm", d.shake_mm)).color(if d.shake_head_pct > 60.0 { CRIT } else if d.shake_head_pct > 35.0 { WARN } else { INK }));
                         ui.label(format!("{:.0}%", d.moving_shot_pct));
-                        ui.label(d.shots.to_string());
+                        ui.label(d.shots.to_string()).on_hover_text(shots_note(d));
                         ui.label(e.meta.accuracy.map(|a| format!("{a:.1}%")).unwrap_or_else(|| "—".into()));
                     }
                     None => {
-                        ui.label(small("analysing…"));
+                        match st.failed.get(&e.stem) {
+                            Some(why) => ui.label(RichText::new("can't be read").color(WARN).size(12.5)).on_hover_text(why),
+                            None => ui.label(small("analysing…")),
+                        };
                         for _ in 0..10 {
                             ui.label("");
                         }
@@ -656,11 +706,7 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
         for (stem, label) in all {
             let on = st.compare.contains(&stem);
             if ui.selectable_label(on, label).clicked() {
-                if on {
-                    st.compare.remove(&stem);
-                } else if st.compare.len() < 6 {
-                    st.compare.insert(stem);
-                }
+                set_compare(st, &stem, !on);
             }
         }
     });
@@ -691,7 +737,7 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
             ("Crosshair wobble (% of a head)", Box::new(|d| d.shake_head_pct), "%", false),
             ("Fired while still moving", Box::new(|d| d.moving_shot_pct), "%", false),
             ("Estimated misses", Box::new(|d| d.probable_miss_pct), "%", false),
-            ("Shots per minute", Box::new(|d| if d.aim_minutes > 0.0 { d.shots as f64 / d.minutes.max(0.1) } else { 0.0 }), "", true),
+            ("Shots per minute (est.)", Box::new(|d| if d.aim_minutes > 0.0 { d.shots as f64 / d.minutes.max(0.1) } else { 0.0 }), "", true),
             ("cm per 360°", Box::new(|d| d.cm360), " cm", true),
         ];
         egui::Grid::new("cmp").striped(true).spacing(vec2(22.0, 6.0)).show(ui, |ui| {
@@ -704,7 +750,7 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
                 ui.label(RichText::new(*label).color(INK2));
                 let vals: Vec<f64> = named.iter().map(|(_, _, d)| f(d)).collect();
                 let best = if *higher_better { vals.iter().cloned().fold(f64::MIN, f64::max) } else { vals.iter().cloned().fold(f64::MAX, f64::min) };
-                let neutral = *label == "cm per 360°";
+                let neutral = *label == "cm per 360°" || label.starts_with("Shots per minute");
                 for v in &vals {
                     let txt = match *unit {
                         " mm" => format!("{:.2}{}", v, unit),
@@ -878,7 +924,7 @@ fn correlation(a: &[f64], b: &[f64]) -> Option<f64> {
 /// with it the most in this player's sessions.
 fn accuracy_card(ui: &mut Ui, ds: &[(String, SessionData)], accs: &[Option<f64>], xf: &(impl Fn(f64) -> String + Clone + 'static), changes: &[(f64, egui::Color32)]) {
     let with: Vec<(usize, f64)> = accs.iter().enumerate().filter_map(|(i, a)| a.map(|v| (i, v))).collect();
-    card(ui, "In-game accuracy and Aim Lens", "Accuracy you typed in from the game, next to Aim Lens's estimate of shots that hit (100% minus estimated misses). The game counts every bullet of a spray, so its number is usually much lower; what matters is whether the two move together. Add accuracy to a session with its Edit button.", |ui| {
+    card(ui, "In-game accuracy and Aim Lens", "Accuracy you typed in from the game, next to Aim Lens's estimate of shots that hit (trigger pulls minus estimated misses). The game counts every bullet of a spray, so its number is usually much lower; what matters is whether the two move together. Add accuracy to a session with its Edit button.", |ui| {
         if with.is_empty() {
             ui.label(small("No session has an in-game accuracy yet. On the Sessions page, click Edit on a session and fill in In-game accuracy."));
             return;
@@ -1105,6 +1151,29 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
     });
     ui.add_space(10.0);
 
+    // windows that were in front lately: one of them may be the game
+    let unknown = st.status.as_ref().filter(|s| s.state != "recording" && s.game.is_empty() && s.open_game.is_empty()).map(|s| s.unknown.clone()).unwrap_or_default();
+    if !unknown.is_empty() && st.recorder_alive() {
+        let main = st.cfg.main_game().clone();
+        card(ui, "Game running but not found?", "Start the game, switch to it for a few seconds, then come back here. These windows were in front lately. If one of them is your game, click it and Aim Lens will know it from now on.", |ui| {
+            for t in &unknown {
+                ui.horizontal(|ui| {
+                    if ui.button(format!("This is {}", main.name)).clicked() {
+                        if let Some(g) = st.cfg.games.iter_mut().find(|g| g.id == main.id) {
+                            g.learn_title(t);
+                            g.enabled = true;
+                            changed = true;
+                        }
+                        store::log(&st.base, "window", &format!("window \"{t}\" is now known as {}", main.name));
+                    }
+                    ui.label(RichText::new(t).color(INK));
+                });
+            }
+            ui.label(small("Another game? Choose it as the main game above first."));
+        });
+        ui.add_space(10.0);
+    }
+
     let dpi = st.cfg.dpi;
     let mut delete: Option<String> = None;
     card(ui, "Games", "Switch on the games you play. Open one to set its sensitivity. Sensitivity scales differ between games; Aim Lens converts each one to degrees.", |ui| {
@@ -1125,7 +1194,7 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
                         if ui.button(if open { "Close" } else { "Set up" }).clicked() {
                             st.open_game = if open { None } else { Some(g.id.clone()) };
                         }
-                        ui.label(small(format!("sens {}  ·  {:.1} cm / 360°", trim_num(g.sens), g.cm360(dpi))));
+                        ui.label(small(format!("sens {}  ·  {:.1} cm / 360°  ·  {}", (g.sens * 1000.0).round() / 1000.0, g.cm360(dpi), if g.rpm > 0.0 { format!("{:.0} rounds/min", g.rpm) } else { "one shot per click".into() })));
                     });
                 });
                 if !open {
@@ -1170,6 +1239,12 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
                         changed |= ui.add(egui::Slider::new(&mut g.ads, 0.05..=2.0).step_by(0.01).fixed_decimals(2)).changed();
                         ui.end_row();
                     }
+                    ui.label("Weapon fire rate");
+                    ui.vertical(|ui| {
+                        changed |= ui.add(egui::Slider::new(&mut g.rpm, 0.0..=1500.0).step_by(1.0).fixed_decimals(0).suffix(" rounds/min")).changed();
+                        ui.label(small("While you hold the left button, Aim Lens counts shots at this rate. Use the weapon you play most; the game shows it in the weapon's detailed stats. 0 = every click is one shot (semi-automatic weapons)."));
+                    });
+                    ui.end_row();
                     ui.label("Field of view");
                     changed |= ui.add(egui::Slider::new(&mut g.fov, 60.0..=130.0).step_by(1.0).fixed_decimals(0)).on_hover_text("Only used by the aim test, to draw the scene like the game").changed();
                     ui.end_row();

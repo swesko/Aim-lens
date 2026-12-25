@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the analysis changes, so cached results are rebuilt.
-pub const ANALYSIS_VERSION: u32 = 5;
+pub const ANALYSIS_VERSION: u32 = 6;
 
 // ---------------------------------------------------------------- settings
 
@@ -30,6 +30,9 @@ pub struct GameProfile {
     pub fov: f64,
     /// holding the right button aims down sights
     pub right_ads: bool,
+    /// the weapon's fire rate while the left button is held, in rounds per
+    /// minute; 0 = every click is one shot
+    pub rpm: f64,
     /// recognised automatically
     pub enabled: bool,
 }
@@ -45,11 +48,28 @@ impl GameProfile {
             ads: 1.0,
             fov: g.fov_default,
             right_ads: g.right_ads,
+            rpm: g.rpm,
             enabled: true,
         }
     }
     pub fn builtin(&self) -> Option<&'static games::BuiltIn> {
         games::builtin(&self.id)
+    }
+    /// Is this window title this game's?
+    pub fn matches_title(&self, title: &str) -> bool {
+        games::title_matches(title, &self.titles) || self.builtin().map(|b| games::title_starts(title, b.starts)).unwrap_or(false)
+    }
+    /// Adds a window title seen on this PC to the texts that recognise the game.
+    pub fn learn_title(&mut self, title: &str) {
+        // commas separate the texts, so the title can't keep its own
+        let t = title.replace(',', " ").trim().to_string();
+        if t.is_empty() || self.matches_title(&t) {
+            return;
+        }
+        if !self.titles.trim().is_empty() {
+            self.titles.push_str(", ");
+        }
+        self.titles.push_str(&t);
     }
     pub fn is_custom(&self) -> bool {
         self.builtin().is_none()
@@ -62,6 +82,7 @@ impl GameProfile {
         s.yaw = self.yaw;
         s.ads = if self.right_ads { self.ads } else { 1.0 };
         s.right_ads = self.right_ads;
+        s.rpm = self.rpm;
         s
     }
     /// (min, max) for the sensitivity slider
@@ -128,7 +149,7 @@ impl Config {
                         if games::builtin(id).is_some() || !id.starts_with("custom") {
                             continue;
                         }
-                        c.games.push(GameProfile { id: id.to_string(), name: id.to_string(), titles: String::new(), yaw: 0.0066, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, enabled: true });
+                        c.games.push(GameProfile { id: id.to_string(), name: id.to_string(), titles: String::new(), yaw: 0.0066, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, rpm: 600.0, enabled: true });
                     }
                     let custom = games::builtin(id).is_none();
                     let g = c.games.iter_mut().find(|g| g.id == id).unwrap();
@@ -138,6 +159,7 @@ impl Config {
                         "ads" => g.ads = v.parse().unwrap_or(g.ads),
                         "fov" => g.fov = v.parse().unwrap_or(g.fov),
                         "right_ads" => g.right_ads = parse_bool(v),
+                        "rpm" => g.rpm = v.parse::<f64>().ok().filter(|r| (0.0..=3000.0).contains(r)).unwrap_or(g.rpm),
                         "titles" => g.titles = v.to_string(),
                         "name" if custom => g.name = v.to_string(),
                         "yaw" if custom => g.yaw = v.parse::<f64>().ok().filter(|y| *y > 0.0 && y.is_finite()).unwrap_or(g.yaw),
@@ -172,6 +194,7 @@ impl Config {
             one(&mut s, "ads", format!("{}", g.ads));
             one(&mut s, "fov", format!("{}", g.fov));
             one(&mut s, "right_ads", (g.right_ads as u8).to_string());
+            one(&mut s, "rpm", format!("{}", g.rpm));
             one(&mut s, "titles", g.titles.clone());
         }
         s
@@ -199,7 +222,7 @@ impl Config {
         if title.trim().is_empty() || games::never_a_game(title, class) {
             return None;
         }
-        self.games.iter().filter(|g| g.enabled).find(|g| games::title_matches(title, &g.titles))
+        self.games.iter().filter(|g| g.enabled).find(|g| g.matches_title(title))
     }
 
     /// Adds an empty custom game and returns its id.
@@ -209,7 +232,7 @@ impl Config {
             n += 1;
         }
         let id = format!("custom{n}");
-        self.games.push(GameProfile { id: id.clone(), name: format!("My game {n}"), titles: String::new(), yaw: 0.022, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, enabled: true });
+        self.games.push(GameProfile { id: id.clone(), name: format!("My game {n}"), titles: String::new(), yaw: 0.022, sens: 1.0, ads: 1.0, fov: 100.0, right_ads: true, rpm: 600.0, enabled: true });
         id
     }
 }
@@ -227,7 +250,9 @@ pub fn log(base: &Path, who: &str, msg: &str) {
     if let Ok(m) = std::fs::metadata(&p) {
         if m.len() > 2_000_000 {
             if let Ok(s) = std::fs::read_to_string(&p) {
-                let keep = &s[s.len() / 2..];
+                // the middle can fall inside a letter like é, which must not be cut
+                let mid = (s.len() / 2..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
+                let keep = &s[mid..];
                 let start = keep.find('\n').map(|i| i + 1).unwrap_or(0);
                 let _ = std::fs::write(&p, &keep[start..]);
             }
@@ -263,6 +288,29 @@ pub struct Status {
     /// the game being recorded, or the one in front
     #[serde(default)]
     pub game: String,
+    /// a known game that is open but not in front
+    #[serde(default)]
+    pub open_game: String,
+    /// titles of windows that were in front lately and aren't a known game,
+    /// newest first, so the user can point out the game
+    #[serde(default)]
+    pub unknown: Vec<String>,
+    /// recording was stopped by hand, so auto-record waits until the game is left
+    #[serde(default)]
+    pub paused: bool,
+    /// the recorder's version (empty before 2.3)
+    #[serde(default)]
+    pub version: String,
+}
+
+/// Remembers a window that was in front and isn't a known game.
+pub fn note_unknown(list: &mut Vec<String>, title: &str) {
+    if list.first().map(|t| t == title).unwrap_or(false) {
+        return;
+    }
+    list.retain(|t| t != title);
+    list.insert(0, title.to_string());
+    list.truncate(5);
 }
 
 pub fn unix_now() -> u64 {
@@ -331,7 +379,22 @@ pub struct SessionData {
     /// landing % of each judged flick (for smooth overlays), capped length
     pub landings: Vec<f32>,
     pub settles: Vec<f32>,
+    /// shots fired, estimated from the fire rate while the button is held
     pub shots: usize,
+    /// presses of the left button
+    #[serde(default)]
+    pub pulls: usize,
+    #[serde(default)]
+    pub spray_shots: usize,
+    /// the fire rate used, and whether it came from the game's settings
+    /// because the recording has none of its own
+    #[serde(default)]
+    pub rpm: f64,
+    #[serde(default)]
+    pub rpm_from_settings: bool,
+    /// the mouse check result the findings were written with (0 = none)
+    #[serde(default)]
+    pub checked_hz: f64,
     pub taps: usize,
     pub holds: usize,
     pub rclicks: usize,
@@ -345,8 +408,22 @@ pub struct SessionData {
     pub ads_shake_mm: f64,
     pub ads_shake_deg: f64,
     /// share of flicks past the target in 5-minute blocks
+    #[serde(deserialize_with = "gaps_as_nan")]
     pub over_by_block: Vec<f32>,
     pub findings: Vec<FindingJ>,
+}
+
+/// JSON has no NaN: a block with too few flicks is saved as null. Reading it
+/// back as a plain number would fail, and with it the whole file.
+fn gaps_as_nan<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+    Ok(Vec::<Option<f32>>::deserialize(d)?.into_iter().map(|v| v.unwrap_or(f32::NAN)).collect())
+}
+
+/// Saved results that can't be read are only a cache: drop them and analyse
+/// again, but never lose the name, note and settings next to them.
+fn data_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SessionData>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
 }
 
 /// Per-session things the user can change in Studio.
@@ -363,7 +440,17 @@ pub struct SessionMeta {
     pub dpi: Option<f64>,
     pub sens: Option<f64>,
     pub ads: Option<f64>,
+    #[serde(default)]
+    pub rpm: Option<f64>,
+    #[serde(default, deserialize_with = "data_or_none")]
     pub data: Option<SessionData>,
+}
+
+impl SessionMeta {
+    /// Everything here that changes the analysis.
+    fn overrides(&self) -> (Option<String>, [Option<f64>; 4]) {
+        (self.game.clone(), [self.dpi, self.sens, self.ads, self.rpm])
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -387,6 +474,13 @@ impl SessionEntry {
     pub fn fresh(&self) -> bool {
         self.meta.data.as_ref().map(|d| d.version == ANALYSIS_VERSION).unwrap_or(false)
     }
+    /// Does it need analysing: never done, done by an older version, or done
+    /// before a setting or mouse check that it depends on changed?
+    pub fn stale(&self, cfg: &Config, checked_hz: f64) -> bool {
+        let Some(d) = self.meta.data.as_ref().filter(|_| self.fresh()) else { return true };
+        let rpm_changed = d.rpm_from_settings && cfg.game(&d.game_id).map(|g| g.rpm != d.rpm).unwrap_or(false);
+        rpm_changed || (d.signal_throttled && d.checked_hz != checked_hz)
+    }
 }
 
 pub fn sessions_dir(base: &Path) -> PathBuf {
@@ -403,8 +497,25 @@ pub fn load_meta(rec: &Path) -> SessionMeta {
 
 pub fn save_meta(rec: &Path, m: &SessionMeta) {
     if let Ok(s) = serde_json::to_string_pretty(m) {
-        let _ = std::fs::write(meta_path(rec), s);
+        // through a temporary file, so a crash can't leave half a file
+        let tmp = rec.with_extension("json.tmp");
+        if std::fs::write(&tmp, &s).is_ok() && std::fs::rename(&tmp, meta_path(rec)).is_err() {
+            let _ = std::fs::write(meta_path(rec), s);
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
+}
+
+/// A file name for a new recording that no other recording has: two can start
+/// in the same minute, and the second must not replace the first.
+pub fn new_recording_path(dir: &Path, label: &str) -> PathBuf {
+    let mut p = dir.join(format!("aim-{label}.aimrec"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("aim-{label}-{n}.aimrec"));
+        n += 1;
+    }
+    p
 }
 
 /// All recordings, newest first.
@@ -429,6 +540,8 @@ pub struct SessionSetup {
     pub set: Settings,
     pub game_id: String,
     pub game: String,
+    /// the fire rate is the game's current setting, not the session's own
+    pub rpm_from_settings: bool,
 }
 
 /// The settings a session is analysed with: its own overrides first, then
@@ -441,6 +554,7 @@ pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> 
         r.get_f64("fov", 100.0),
     );
     let rec_game = r.header.get("game").cloned().filter(|g| !g.is_empty()).unwrap_or_else(|| "cod".into());
+    let mut own_rpm = meta.rpm;
     let (game_id, game) = match meta.game.as_ref().and_then(|id| cfg.game(id)) {
         // the user picked another game for this session: use that game's maths
         Some(g) if g.id != rec_game => {
@@ -450,6 +564,7 @@ pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> 
         }
         _ => {
             set.yaw = r.get_f64("yaw", COD_YAW);
+            own_rpm = own_rpm.or_else(|| r.header.get("rpm").and_then(|v| v.parse().ok()));
             set.right_ads = r.header.get("right_ads").map(|v| parse_bool(v)).unwrap_or(true);
             let name = r.header.get("game_name").cloned().filter(|n| !n.is_empty()).or_else(|| cfg.game(&rec_game).map(|g| g.name.clone())).unwrap_or_else(|| "Call of Duty".into());
             (rec_game, name)
@@ -464,7 +579,8 @@ pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> 
         set.checked_hz = mc.0;
         set.checked_steady = mc.1;
     }
-    SessionSetup { set, game_id, game }
+    set.rpm = own_rpm.or_else(|| cfg.game(&game_id).map(|g| g.rpm)).unwrap_or(0.0);
+    SessionSetup { set, game_id, game, rpm_from_settings: own_rpm.is_none() }
 }
 
 fn level_name(l: &Level) -> &'static str {
@@ -536,7 +652,12 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
         landing_bins: sm.landing_bins,
         landings: judged.iter().step_by(step).map(|f| f.landing_pct as f32).collect(),
         settles: judged.iter().step_by(step).map(|f| f.settle_ms as f32).collect(),
-        shots: sm.clicks,
+        shots: sm.shots as usize,
+        pulls: sm.clicks,
+        spray_shots: sm.spray_shots as usize,
+        rpm: set.rpm,
+        rpm_from_settings: setup.rpm_from_settings,
+        checked_hz: set.checked_hz,
         taps: sm.taps,
         holds: sm.holds,
         rclicks: sm.rclicks,
@@ -558,10 +679,16 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
 /// it, and rewrite its HTML report. Returns the data.
 pub fn analyse_session(base: &Path, entry: &SessionEntry) -> Result<SessionData, String> {
     let r = rec::read(&entry.rec).map_err(|e| format!("Could not read {}: {}", entry.rec.display(), e))?;
-    let setup = session_settings(base, &r, &entry.meta);
+    // the settings on disk, not the ones in `entry`: they may have been edited since
+    let before = load_meta(&entry.rec);
+    let setup = session_settings(base, &r, &before);
     let sm = analysis::analyze(&r.events, &setup.set);
     let data = session_data(&sm, &setup, &r.get("started"), &r.get("device"));
     let mut meta = load_meta(&entry.rec);
+    if meta.overrides() != before.overrides() {
+        // edited while this ran: these results are already out of date
+        return Ok(data);
+    }
     meta.data = Some(data.clone());
     save_meta(&entry.rec, &meta);
     let html = crate::report::session_html(&sm, &setup.set, &setup.game, "Aim Lens report", &r.get("started"), &r.get("device"), &history_rows(base), false);
@@ -673,6 +800,7 @@ mod tests {
             g.sens = 10.0;
             g.yaw = games::yaw_from_cm(40.0, 1600.0, 10.0);
             g.right_ads = false;
+            g.rpm = 860.0;
         }
         c2.games.iter_mut().find(|g| g.id == "valorant").unwrap().sens = 0.31;
         c2.main = id.clone();
@@ -693,6 +821,98 @@ mod tests {
         let c5 = Config::parse("game.../x.sens=4\ngame.cs2.yaw=99\ngame.custom9.yaw=-1\n");
         assert_eq!(c5.game("cs2").unwrap().yaw, 0.022);
         assert_eq!(c5.game("custom9").unwrap().yaw, 0.0066);
+    }
+
+    #[test]
+    fn learns_a_window_title() {
+        let mut c = Config::parse("game.cod.titles=Call of Duty\n");
+        assert!(c.match_window("Warzone", "X").is_some());
+        assert!(c.match_window("CoD, Season 1", "X").is_none());
+        let g = c.games.iter_mut().find(|g| g.id == "cod").unwrap();
+        g.learn_title("CoD, Season 1");
+        g.learn_title("CoD, Season 1");
+        assert_eq!(g.titles, "Call of Duty, CoD  Season 1");
+        let c = Config::parse(&c.to_text());
+        assert_eq!(c.match_window("CoD, Season 1", "X").map(|g| g.id.as_str()), Some("cod"));
+        let mut l = Vec::new();
+        for t in ["a", "b", "a", "c", "d", "e", "f"] {
+            note_unknown(&mut l, t);
+        }
+        assert_eq!(l, ["f", "e", "d", "c", "a"]);
+    }
+
+    #[test]
+    fn log_trim_keeps_whole_letters() {
+        let base = std::env::temp_dir().join("aimlens_store_test_log");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // the middle byte falls inside an é
+        std::fs::write(base.join("aimlens.log"), format!("x{}\nlast line\n", "é".repeat(1_100_000))).unwrap();
+        log(&base, "test", "after");
+        let l = read_log(&base, 10);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0], "last line");
+    }
+
+    /// A recording with a stretch of only a few flicks, saved in `base`.
+    fn quiet_end_session(base: &Path) -> PathBuf {
+        let _ = std::fs::remove_dir_all(base);
+        std::fs::create_dir_all(sessions_dir(base)).unwrap();
+        let set = Settings::new(800.0, 6.0, 100.0);
+        let evs = crate::synth::session(&crate::synth::Profile::good(), &set, 310.0, 3);
+        let h: std::collections::BTreeMap<String, String> = [("sens", "6"), ("dpi", "800"), ("background", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let p = new_recording_path(&sessions_dir(base), "2026-12-22_17-35");
+        let mut w = rec::Writer::create(&p, &h).unwrap();
+        for e in &evs {
+            w.push(e).unwrap();
+        }
+        w.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn results_with_a_gap_and_the_name_survive() {
+        let base = std::env::temp_dir().join("aimlens_store_test_gap");
+        let p = quiet_end_session(&base);
+        assert!(new_recording_path(&sessions_dir(&base), "2026-12-22_17-35").ends_with("aim-2026-12-22_17-35-2.aimrec"));
+        save_meta(&p, &SessionMeta { name: "new pad".into(), accuracy: Some(21.5), ..Default::default() });
+        let d = analyse_session(&base, &list_sessions(&base)[0]).unwrap();
+        assert!(d.over_by_block.iter().any(|v| v.is_nan()), "{:?}", d.over_by_block);
+        let e = &list_sessions(&base)[0];
+        assert!(e.fresh());
+        assert_eq!((e.meta.name.as_str(), e.meta.accuracy), ("new pad", Some(21.5)));
+        assert!(e.meta.data.as_ref().unwrap().over_by_block.iter().any(|v| v.is_nan()));
+        // results that can't be read at all don't take the name with them
+        std::fs::write(p.with_extension("json"), r#"{"name":"kept","note":"","dpi":null,"sens":null,"ads":null,"data":{"version":"?"}}"#).unwrap();
+        let m = load_meta(&p);
+        assert_eq!(m.name, "kept");
+        assert!(m.data.is_none());
+    }
+
+    #[test]
+    fn analysis_follows_settings() {
+        let base = std::env::temp_dir().join("aimlens_store_test_follow");
+        let p = quiet_end_session(&base);
+        let mut cfg = Config::default();
+        cfg.save(&base);
+        let old = list_sessions(&base)[0].clone();
+        let d = analyse_session(&base, &old).unwrap();
+        assert!(d.shots > d.pulls, "{} {}", d.shots, d.pulls);
+        assert!(!list_sessions(&base)[0].stale(&cfg, 0.0));
+        // a new fire rate or a mouse check makes the results stale
+        cfg.games[0].rpm = 0.0;
+        cfg.save(&base);
+        write_mouse_check(&base, 1000.0, 99.0, 0.0, 0, "");
+        assert!(list_sessions(&base)[0].stale(&cfg, 0.0));
+        let d = analyse_session(&base, &old).unwrap();
+        assert_eq!(d.shots, d.pulls);
+        assert_eq!(d.checked_hz, 1000.0);
+        assert!(!list_sessions(&base)[0].stale(&cfg, d.checked_hz));
+        // settings changed on disk count, even when the caller holds an older copy
+        let mut m = load_meta(&p);
+        m.sens = Some(3.0);
+        save_meta(&p, &m);
+        assert_eq!(analyse_session(&base, &old).unwrap().sens, 3.0);
     }
 
     #[test]

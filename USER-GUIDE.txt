@@ -1,4 +1,4 @@
-Aim Lens 2.2
+Aim Lens 2.3
 ============
 
 Two files that go in the same folder:
@@ -9,6 +9,29 @@ Two files that go in the same folder:
   AimLensStudio.exe  the window (6 MB): sessions, comparisons, trends, aim tests,
                      mouse checks, settings and the log. Open it when you want to
                      look at your aim, close it while you play.
+
+What's new in 2.3
+-----------------
+- Sprays count as many shots. While you hold the left button, Aim Lens counts
+  shots at your weapon's fire rate instead of one shot per click. Set the rate
+  under Settings, Games, Set up ("Weapon fire rate"), or for one session with
+  its Edit button. It is an estimate: Aim Lens can't see which weapon you hold,
+  a reload or an empty magazine. "Fired while still moving" and the estimated
+  misses are still counted per trigger pull.
+- Finding the game: symbols and invisible characters in the window title no
+  longer matter, and Warzone is found under its own name too. The bar at the top
+  says when the game is open behind another window. If it still isn't found,
+  Settings lists the windows you had in front so you can point out the game.
+- "Stop recording" now stays stopped while you are in the game. Auto-record is
+  back once you have left the game for 90 seconds.
+- Bug fixes: sessions with a quiet 5 minutes lost their results, name, note and
+  accuracy; "Use my settings for all" did nothing; an edit made while other
+  sessions were being analysed got lost; the Mouse check result now reaches
+  older sessions; side-to-side wobble while spraying uses the ADS multiplier;
+  a setting changed right before closing the window is saved; two recordings in
+  the same minute no longer overwrite each other.
+To update: right-click the Aim Lens icon in the tray, choose Quit, replace both
+.exe files, then open AimLensStudio.exe.
 
 What's new in 2.2
 -----------------
@@ -87,7 +110,8 @@ Anti-cheat
 ----------
 The recorder reads mouse movement and clicks through Windows Raw Input (the
 standard input any program can use) and checks the title and class name of the
-window in front.
+window in front. While no game is in front it also looks through the titles of
+the open windows, to tell you when a game is open behind another window.
 It never opens or reads the game, injects nothing, draws nothing over the game,
 installs no hooks or drivers, sends no input and needs no administrator rights.
 The window reads only Aim Lens's own files. Only each game's maker can say for
@@ -114,5 +138,5 @@ sessions\*.aimrec           recordings; *.json next to them = saved results, nam
 reports\*.html              printable reports (the Full report button)
 mousecheck.txt, mousecheck_history.csv, aimtest_history.csv, status.json
 
-Source code: aim-lens-2.2-source.zip, and the Aim-lens repository on GitHub. Build with Rust: cargo build --release
+Source code: the Aim-lens repository on GitHub. Build with Rust: cargo build --release
 (Windows target: x86_64-pc-windows-gnu or msvc).

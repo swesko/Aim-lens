@@ -197,7 +197,7 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
         h += &format!("<div class=\"tile\"><div class=\"k\">Mouse signal</div><div class=\"v\">{:.0} Hz</div><div class=\"n\">{:.0}% of reports on time</div></div>", sm.poll_hz_nominal, sm.poll_steady_pct);
     }
     h += &format!("<div class=\"tile\"><div class=\"k\">{}</div><div class=\"v\">{}</div><div class=\"n\">{:.0}% past, {:.0}% short, {:.0}% close</div></div>", if sm.flick_basis_shots { "Aimed flicks" } else { "Flicks found" }, sm.n_clean + sm.n_over + sm.n_under, sm.over_pct, sm.under_pct, sm.clean_pct);
-    h += &format!("<div class=\"tile\"><div class=\"k\">Shots (left clicks)</div><div class=\"v\">{}</div><div class=\"n\">about {:.0}% look like misses (estimate)</div></div>", sm.clicks, sm.probable_miss_pct);
+    h += &format!("<div class=\"tile\"><div class=\"k\">Shots fired (estimate)</div><div class=\"v\">{}</div><div class=\"n\">{} trigger pulls, {} of them held; about {:.0}% of pulls look like misses</div></div>", sm.shots, sm.clicks, sm.holds, sm.probable_miss_pct);
     h += &format!("<div class=\"tile\"><div class=\"k\">Hand wobble in slow hip-fire aim</div><div class=\"v\">{:.2} mm</div><div class=\"n\">crosshair {:.2}°, {:.0}% of a head at 30 m</div></div>", sm.shake_mm, sm.shake_deg, head_pct);
     h += "</div>";
 
@@ -252,13 +252,15 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
     let ct: u64 = c.iter().sum();
     let clabels = ["crosshair|stopped", "following|a target", "still|flicking", "still|correcting"];
     let cvals: Vec<f64> = c.iter().map(|&n| pct(n, ct)).collect();
-    let ctips: Vec<String> = (0..4).map(|i| format!("{}: {} shots ({:.0}%)", clabels[i].replace('|', " "), c[i], cvals[i])).collect();
+    let ctips: Vec<String> = (0..4).map(|i| format!("{}: {} trigger pulls ({:.0}%)", clabels[i].replace('|', " "), c[i], cvals[i])).collect();
     h += "<h2>What the crosshair was doing when you fired</h2><div class=\"card\">";
-    h += "<p class=\"explain\">Aim Lens can't see hits in the game. It can see when you clicked and how the mouse moved around that moment. Shots fired while still flicking or correcting miss far more often. A quick small nudge followed by another shot also usually means the first one missed.</p>";
+    h += "<p class=\"explain\">Aim Lens can't see hits in the game. It can see when you pressed the trigger and how the mouse moved around that moment; each press counts once here, held or not. Shots fired while still flicking or correcting miss far more often. A quick small nudge followed by another shot also usually means the first one missed.</p>";
     h += &bars(&clabels, &cvals, &["--s1", "--s1", "--d2", "--d1"], "%", &ctips);
     h += &format!(
-        "<p class=\"note\">Held shots count as \"still correcting\" only on the chart: pulling onto a target and fighting recoil while you spray is normal, so only single shots count towards fired-while-moving. {} single shots, {} held (spray) shots. After {:.0}% of single shots you nudged and fired again. Side-to-side wobble while spraying: {:.1}° per second. Estimated misses: {:.0}% of shots (re-aims plus shots fired mid-flick; an estimate, not game data).</p>",
-        sm.taps, sm.holds, sm.reaim_pct, sm.spray_side_dps, sm.probable_miss_pct
+        "<p class=\"note\">Held shots count as \"still correcting\" only on the chart: pulling onto a target and fighting recoil while you spray is normal, so only single shots count towards fired-while-moving. {} single shots, {} sprays (trigger held), {}. After {:.0}% of single shots you nudged and fired again. Side-to-side wobble while spraying: {:.1}° per second. Estimated misses: {:.0}% of trigger pulls (re-aims plus shots fired mid-flick; an estimate, not game data).</p>",
+        sm.taps, sm.holds,
+        if set.rpm > 0.0 { format!("about {} shots in the sprays at {:.0} rounds per minute", sm.spray_shots, set.rpm) } else { "counted as one shot each because no fire rate is set".to_string() },
+        sm.reaim_pct, sm.spray_side_dps, sm.probable_miss_pct
     );
     let _ = ClickCtx::Settled;
     h += "</div>";
@@ -292,7 +294,8 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
         let nb = ((sm.flicks.last().unwrap().t_start_ms - t0) / block).floor() as usize + 1;
         let mut tot = vec![0u32; nb];
         let mut over = vec![0u32; nb];
-        for f in sm.flicks.iter().filter(|f| f.kind != crate::analysis::FlickKind::Unclear) {
+        // the same flicks as every other number on the page
+        for f in sm.flicks.iter().filter(|f| f.kind != crate::analysis::FlickKind::Unclear && f.size_deg <= 45.0 && (!sm.flick_basis_shots || f.aimed)) {
             let k = ((f.t_start_ms - t0) / block) as usize;
             tot[k] += 1;
             if f.kind == crate::analysis::FlickKind::Over {
