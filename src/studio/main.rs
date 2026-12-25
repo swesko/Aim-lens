@@ -34,10 +34,10 @@ pub struct Edit {
     pub dpi: f64,
     pub sens: f64,
     pub ads: f64,
-    pub rpm: f64,
     /// accuracy the game showed, if the user knows it
     pub has_acc: bool,
     pub accuracy: f64,
+    pub rpm: f64,
 }
 
 pub struct Studio {
@@ -65,6 +65,8 @@ pub struct Studio {
     pub game_filter: Option<String>,
     /// the game opened on the Settings page
     pub open_game: Option<String>,
+    /// show the list of windows seen in front on the Settings page
+    pub show_recent: bool,
     pub first: bool,
     pub demo: bool,
 }
@@ -98,6 +100,7 @@ impl Studio {
             start_with_windows: recorder::start_with_windows(),
             game_filter: None,
             open_game: None,
+            show_recent: false,
             first: true,
             demo,
         };

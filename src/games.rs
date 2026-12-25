@@ -22,9 +22,8 @@ pub struct BuiltIn {
     pub right_ads: bool,
     pub ads_label: &'static str,
     pub fov_default: f64,
-    /// A typical automatic weapon's fire rate, in rounds per minute. Only a
-    /// starting value: the player sets their own weapon's.
-    pub rpm: f64,
+    /// typical fire rate of an automatic rifle in the game (rounds per minute)
+    pub rpm_default: f64,
     pub note: &'static str,
 }
 
@@ -45,7 +44,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: true,
         ads_label: "ADS sensitivity multiplier",
         fov_default: 100.0,
-        rpm: 800.0,
+        rpm_default: 750.0,
         note: "Black Ops 7, Black Ops 6, Warzone and Modern Warfare all use the same scale.",
     },
     BuiltIn {
@@ -61,7 +60,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: true,
         ads_label: "Scoped sensitivity multiplier",
         fov_default: 103.0,
-        rpm: 600.0,
+        rpm_default: 585.0,
         note: "Right button is aim down sights or scope for most guns.",
     },
     BuiltIn {
@@ -77,7 +76,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: false,
         ads_label: "Zoom sensitivity ratio",
         fov_default: 106.0,
-        rpm: 600.0,
+        rpm_default: 600.0,
         note: "Right button is a scope only on some guns, so it isn't treated as aiming down sights.",
     },
     BuiltIn {
@@ -93,7 +92,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: true,
         ads_label: "ADS multiplier (1x scope)",
         fov_default: 106.0,
-        rpm: 750.0,
+        rpm_default: 600.0,
         note: "",
     },
     BuiltIn {
@@ -109,7 +108,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: false,
         ads_label: "Relative aim sensitivity while zoomed (as a fraction)",
         fov_default: 103.0,
-        rpm: 600.0,
+        rpm_default: 0.0,
         note: "Right button is a hero ability for most heroes.",
     },
     BuiltIn {
@@ -125,7 +124,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: true,
         ads_label: "Targeting sensitivity (as a fraction: 45% = 0.45)",
         fov_default: 103.0,
-        rpm: 330.0,
+        rpm_default: 330.0,
         note: "Type the X-axis value as a percentage: 6.5 for 6.5%.",
     },
     BuiltIn {
@@ -141,7 +140,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         right_ads: false,
         ads_label: "Zoom multiplier",
         fov_default: 103.0,
-        rpm: 600.0,
+        rpm_default: 0.0,
         note: "Right button is a hero ability for most heroes.",
     },
 ];
@@ -171,32 +170,48 @@ pub fn never_a_game(title: &str, class: &str) -> bool {
     NOT_GAME_TITLE_ENDS.iter().any(|e| t.ends_with(e))
 }
 
-/// Only the letters and digits of a title, in lower case. Games put ®, ™,
-/// double spaces and invisible characters in their titles, sometimes between
-/// the words, so those must not decide whether a title matches.
-fn letters(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+/// Lower case, without ® ™ ©, and with every kind of space (a no-break
+/// space too) as one plain space, so "Call of Duty®" matches "call of duty".
+pub fn normalise(s: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in s.chars() {
+        // symbols, and characters that take no space on screen
+        if matches!(ch, '®' | '™' | '©' | '\u{ad}' | '\u{200c}'..='\u{200f}' | '\u{2060}' | '\u{feff}') {
+            continue;
+        }
+        // a comma counts as a space: it separates the texts in a game's list
+        if ch.is_whitespace() || ch == '\u{200b}' || ch == ',' {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.extend(ch.to_lowercase());
+    }
+    out
 }
 
 /// Does a window title match a comma-separated list of title texts?
 pub fn title_matches(title: &str, list: &str) -> bool {
-    let t = letters(title);
-    list.split(',').map(letters).any(|s| !s.is_empty() && t.contains(&s))
+    let t = normalise(title);
+    list.split(',').map(normalise).any(|s| !s.is_empty() && t.contains(&s))
 }
 
 /// Does a window title start with one of these names?
 pub fn title_starts(title: &str, names: &[&str]) -> bool {
-    let t = letters(title);
-    names.iter().any(|n| t.starts_with(&letters(n)))
+    let t = normalise(title);
+    names.iter().any(|n| t.starts_with(&normalise(n)))
 }
 
-/// Parts of Windows itself that come to the front between programs (desktop,
-/// taskbar, Start, the Alt+Tab switcher). Not worth offering as a game.
+/// Parts of Windows itself that come to the front between programs: desktop,
+/// taskbar, Start and the Alt+Tab switcher.
 const WINDOWS_SHELL_CLASSES: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "MultitaskingViewFrame", "XamlExplorerHostIslandWindow", "ForegroundStaging", "TaskSwitcherWnd", "Windows.UI.Core.CoreWindow"];
 
-/// Could this window be a game Aim Lens doesn't recognise yet?
-pub fn maybe_a_game(title: &str, class: &str) -> bool {
-    !letters(title).is_empty() && !never_a_game(title, class) && !WINDOWS_SHELL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
+pub fn windows_shell(class: &str) -> bool {
+    WINDOWS_SHELL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
 }
 
 /// cm of mouse travel for a full 360° turn.
@@ -215,18 +230,16 @@ mod tests {
     #[test]
     fn matching() {
         assert!(title_matches("Call of Duty® HQ", "Call of Duty"));
+        assert!(title_matches("Call\u{a0}of\u{a0}Duty®: Black Ops 7", "Call of Duty"));
+        assert!(title_matches("CALL OF DUTY", "call  of duty"));
         assert!(title_matches("VALORANT  ", "valorant"));
         assert!(title_matches("Marvel Rivals", "Marvel Rivals, Marvel-Win64"));
         assert!(!title_matches("Notepad", " , "));
-        // symbols, odd spaces and invisible characters don't matter
-        assert!(title_matches("Call\u{200b} of\u{a0}Duty®  HQ", "Call of Duty"));
-        assert!(title_matches("Call\u{200b}of\u{200b}Duty™", "call of duty®"));
+        assert!(title_matches("Call\u{200b} of\u{2060} Duty®  HQ", "Call of Duty"));
         let cod = builtin("cod").unwrap();
         assert!(title_starts("Warzone™", cod.starts));
         assert!(!title_starts("notes about warzone - Notepad", cod.starts));
-        assert!(maybe_a_game("Some Shooter", "UnrealWindow"));
-        assert!(!maybe_a_game("Task Switching", "XamlExplorerHostIslandWindow"));
-        assert!(!maybe_a_game("Aim Lens", ""));
+        assert!(windows_shell("XamlExplorerHostIslandWindow"));
         assert!(never_a_game("Call of Duty: Black Ops 7 - Steam - Google Chrome", "Chrome_WidgetWin_1"));
         assert!(never_a_game("Call of Duty - YouTube", "SomethingElse"));
         assert!(!never_a_game("Call of Duty® HQ", "SomeGameClass"));

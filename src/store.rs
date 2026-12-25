@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the analysis changes, so cached results are rebuilt.
-pub const ANALYSIS_VERSION: u32 = 6;
+pub const ANALYSIS_VERSION: u32 = 7;
 
 // ---------------------------------------------------------------- settings
 
@@ -30,8 +30,7 @@ pub struct GameProfile {
     pub fov: f64,
     /// holding the right button aims down sights
     pub right_ads: bool,
-    /// the weapon's fire rate while the left button is held, in rounds per
-    /// minute; 0 = every click is one shot
+    /// fire rate of the main weapon, rounds per minute (0 = one round per click)
     pub rpm: f64,
     /// recognised automatically
     pub enabled: bool,
@@ -48,7 +47,7 @@ impl GameProfile {
             ads: 1.0,
             fov: g.fov_default,
             right_ads: g.right_ads,
-            rpm: g.rpm,
+            rpm: g.rpm_default,
             enabled: true,
         }
     }
@@ -159,7 +158,7 @@ impl Config {
                         "ads" => g.ads = v.parse().unwrap_or(g.ads),
                         "fov" => g.fov = v.parse().unwrap_or(g.fov),
                         "right_ads" => g.right_ads = parse_bool(v),
-                        "rpm" => g.rpm = v.parse::<f64>().ok().filter(|r| (0.0..=3000.0).contains(r)).unwrap_or(g.rpm),
+                        "rpm" => g.rpm = v.parse::<f64>().ok().filter(|r| r.is_finite() && *r >= 0.0).unwrap_or(g.rpm),
                         "titles" => g.titles = v.to_string(),
                         "name" if custom => g.name = v.to_string(),
                         "yaw" if custom => g.yaw = v.parse::<f64>().ok().filter(|y| *y > 0.0 && y.is_finite()).unwrap_or(g.yaw),
@@ -288,29 +287,33 @@ pub struct Status {
     /// the game being recorded, or the one in front
     #[serde(default)]
     pub game: String,
+    /// the window in front now: title and class name
+    #[serde(default)]
+    pub front_title: String,
+    #[serde(default)]
+    pub front_class: String,
+    /// windows seen in front lately, newest first, to help set up a game
+    #[serde(default)]
+    pub recent: Vec<RecentWindow>,
     /// a known game that is open but not in front
     #[serde(default)]
     pub open_game: String,
-    /// titles of windows that were in front lately and aren't a known game,
-    /// newest first, so the user can point out the game
-    #[serde(default)]
-    pub unknown: Vec<String>,
     /// recording was stopped by hand, so auto-record waits until the game is left
     #[serde(default)]
     pub paused: bool,
-    /// the recorder's version (empty before 2.3)
+    /// the recorder's version (empty before 2.3.1)
     #[serde(default)]
     pub version: String,
 }
 
-/// Remembers a window that was in front and isn't a known game.
-pub fn note_unknown(list: &mut Vec<String>, title: &str) {
-    if list.first().map(|t| t == title).unwrap_or(false) {
-        return;
-    }
-    list.retain(|t| t != title);
-    list.insert(0, title.to_string());
-    list.truncate(5);
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RecentWindow {
+    pub title: String,
+    pub class: String,
+    /// the game it was recognised as, or empty
+    pub game: String,
+    /// skipped on purpose (browser, chat app, File Explorer)
+    pub ignored: bool,
 }
 
 pub fn unix_now() -> u64 {
@@ -379,17 +382,17 @@ pub struct SessionData {
     /// landing % of each judged flick (for smooth overlays), capped length
     pub landings: Vec<f32>,
     pub settles: Vec<f32>,
-    /// shots fired, estimated from the fire rate while the button is held
     pub shots: usize,
-    /// presses of the left button
     #[serde(default)]
-    pub pulls: usize,
+    pub rounds: usize,
     #[serde(default)]
-    pub spray_shots: usize,
-    /// the fire rate used, and whether it came from the game's settings
-    /// because the recording has none of its own
+    pub rounds_moving_pct: f64,
+    #[serde(default)]
+    pub round_miss_pct: f64,
     #[serde(default)]
     pub rpm: f64,
+    /// the fire rate came from the game's settings, because the recording has
+    /// none of its own
     #[serde(default)]
     pub rpm_from_settings: bool,
     /// the mouse check result the findings were written with (0 = none)
@@ -437,11 +440,12 @@ pub struct SessionMeta {
     /// accuracy the game itself showed for this session, in %, typed in by the user
     #[serde(default)]
     pub accuracy: Option<f64>,
+    /// fire rate the user set for this session (rounds per minute)
+    #[serde(default)]
+    pub rpm: Option<f64>,
     pub dpi: Option<f64>,
     pub sens: Option<f64>,
     pub ads: Option<f64>,
-    #[serde(default)]
-    pub rpm: Option<f64>,
     #[serde(default, deserialize_with = "data_or_none")]
     pub data: Option<SessionData>,
 }
@@ -571,6 +575,8 @@ pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> 
         }
     };
     set.ads = if set.right_ads { meta.ads.unwrap_or_else(|| r.get_f64("ads", 1.0)) } else { 1.0 };
+    // fire rate: the session's own, then the file's, then the game's current setting
+    set.rpm = own_rpm.or_else(|| cfg.game(&game_id).map(|g| g.rpm)).unwrap_or(0.0);
     set.background = match r.header.get("background") {
         Some(v) => v == "1",
         None => !r.get("title").trim().is_empty(),
@@ -579,7 +585,6 @@ pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> 
         set.checked_hz = mc.0;
         set.checked_steady = mc.1;
     }
-    set.rpm = own_rpm.or_else(|| cfg.game(&game_id).map(|g| g.rpm)).unwrap_or(0.0);
     SessionSetup { set, game_id, game, rpm_from_settings: own_rpm.is_none() }
 }
 
@@ -652,9 +657,10 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
         landing_bins: sm.landing_bins,
         landings: judged.iter().step_by(step).map(|f| f.landing_pct as f32).collect(),
         settles: judged.iter().step_by(step).map(|f| f.settle_ms as f32).collect(),
-        shots: sm.shots as usize,
-        pulls: sm.clicks,
-        spray_shots: sm.spray_shots as usize,
+        shots: sm.clicks,
+        rounds: sm.rounds,
+        rounds_moving_pct: sm.rounds_moving_pct,
+        round_miss_pct: sm.round_miss_pct,
         rpm: set.rpm,
         rpm_from_settings: setup.rpm_from_settings,
         checked_hz: set.checked_hz,
@@ -834,11 +840,6 @@ mod tests {
         assert_eq!(g.titles, "Call of Duty, CoD  Season 1");
         let c = Config::parse(&c.to_text());
         assert_eq!(c.match_window("CoD, Season 1", "X").map(|g| g.id.as_str()), Some("cod"));
-        let mut l = Vec::new();
-        for t in ["a", "b", "a", "c", "d", "e", "f"] {
-            note_unknown(&mut l, t);
-        }
-        assert_eq!(l, ["f", "e", "d", "c", "a"]);
     }
 
     #[test]
@@ -897,7 +898,7 @@ mod tests {
         cfg.save(&base);
         let old = list_sessions(&base)[0].clone();
         let d = analyse_session(&base, &old).unwrap();
-        assert!(d.shots > d.pulls, "{} {}", d.shots, d.pulls);
+        assert!(d.rounds > d.shots, "{} {}", d.rounds, d.shots);
         assert!(!list_sessions(&base)[0].stale(&cfg, 0.0));
         // a new fire rate or a mouse check makes the results stale
         cfg.games[0].rpm = 0.0;
@@ -905,7 +906,7 @@ mod tests {
         write_mouse_check(&base, 1000.0, 99.0, 0.0, 0, "");
         assert!(list_sessions(&base)[0].stale(&cfg, 0.0));
         let d = analyse_session(&base, &old).unwrap();
-        assert_eq!(d.shots, d.pulls);
+        assert_eq!(d.rounds, d.shots);
         assert_eq!(d.checked_hz, 1000.0);
         assert!(!list_sessions(&base)[0].stale(&cfg, d.checked_hz));
         // settings changed on disk count, even when the caller holds an older copy

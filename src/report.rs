@@ -197,7 +197,7 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
         h += &format!("<div class=\"tile\"><div class=\"k\">Mouse signal</div><div class=\"v\">{:.0} Hz</div><div class=\"n\">{:.0}% of reports on time</div></div>", sm.poll_hz_nominal, sm.poll_steady_pct);
     }
     h += &format!("<div class=\"tile\"><div class=\"k\">{}</div><div class=\"v\">{}</div><div class=\"n\">{:.0}% past, {:.0}% short, {:.0}% close</div></div>", if sm.flick_basis_shots { "Aimed flicks" } else { "Flicks found" }, sm.n_clean + sm.n_over + sm.n_under, sm.over_pct, sm.under_pct, sm.clean_pct);
-    h += &format!("<div class=\"tile\"><div class=\"k\">Shots fired (estimate)</div><div class=\"v\">{}</div><div class=\"n\">{} trigger pulls, {} of them held; about {:.0}% of pulls look like misses</div></div>", sm.shots, sm.clicks, sm.holds, sm.probable_miss_pct);
+    h += &format!("<div class=\"tile\"><div class=\"k\">Rounds fired (estimate)</div><div class=\"v\">{}</div><div class=\"n\">{} trigger pulls, {} of them held; about {:.0}% of pulls look like misses</div></div>", sm.rounds, sm.clicks, sm.holds, sm.probable_miss_pct);
     h += &format!("<div class=\"tile\"><div class=\"k\">Hand wobble in slow hip-fire aim</div><div class=\"v\">{:.2} mm</div><div class=\"n\">crosshair {:.2}°, {:.0}% of a head at 30 m</div></div>", sm.shake_mm, sm.shake_deg, head_pct);
     h += "</div>";
 
@@ -259,7 +259,7 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
     h += &format!(
         "<p class=\"note\">Held shots count as \"still correcting\" only on the chart: pulling onto a target and fighting recoil while you spray is normal, so only single shots count towards fired-while-moving. {} single shots, {} sprays (trigger held), {}. After {:.0}% of single shots you nudged and fired again. Side-to-side wobble while spraying: {:.1}° per second. Estimated misses: {:.0}% of trigger pulls (re-aims plus shots fired mid-flick; an estimate, not game data).</p>",
         sm.taps, sm.holds,
-        if set.rpm > 0.0 { format!("about {} shots in the sprays at {:.0} rounds per minute", sm.spray_shots, set.rpm) } else { "counted as one shot each because no fire rate is set".to_string() },
+        if set.rpm > 0.0 { format!("about {} rounds in all at {:.0} rounds a minute", sm.rounds, set.rpm) } else { "counted as one round each because no fire rate is set".to_string() },
         sm.reaim_pct, sm.spray_side_dps, sm.probable_miss_pct
     );
     let _ = ClickCtx::Settled;

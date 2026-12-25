@@ -165,8 +165,8 @@ struct Session {
     start_qpc: i64,
     auto: bool,
     last_game_tick: u64,
-    /// shots fired in the game, sprays counted by the weapon's fire rate
-    shots: u64,
+    /// rounds fired, held fire counted by the weapon's fire rate
+    rounds: u64,
     /// when the left button went down, while it is held
     down_us: Option<u64>,
     moves_since_tick: u64,
@@ -194,13 +194,14 @@ struct App {
     game_in_front: Option<GameProfile>,
     /// a known game that is open behind other windows
     open_game: String,
-    /// windows that were in front lately and aren't a known game
-    unknown: Vec<String>,
     /// recording was stopped by hand: don't start by itself until the game
     /// has been away from the front for a while
     paused: bool,
     /// last tick with a known game in front
     front_tick: u64,
+    /// windows seen in front lately (for setting up a game in the window)
+    recent: Vec<store::RecentWindow>,
+    front: (String, String),
     /// message Explorer sends when the taskbar comes back after a restart
     taskbar_msg: u32,
 }
@@ -263,8 +264,8 @@ fn start_session(auto: bool) {
     hdr.insert("ads".to_string(), fmt(game.ads));
     hdr.insert("fov".to_string(), fmt(game.fov));
     hdr.insert("yaw".to_string(), game.yaw.to_string());
-    hdr.insert("rpm".to_string(), fmt(game.rpm));
     hdr.insert("right_ads".to_string(), if game.right_ads { "1" } else { "0" }.to_string());
+    hdr.insert("rpm".to_string(), fmt(game.rpm));
     hdr.insert("title".to_string(), game.titles.clone());
     hdr.insert("background".to_string(), "1".to_string());
     let writer = match rec::Writer::create(&path, &hdr) {
@@ -291,7 +292,7 @@ fn start_session(auto: bool) {
         if auto { "game came to the front" } else { "started by hand" },
         fmt(a.cfg.dpi), fmt(game.sens), fmt(game.ads), fmt(game.rpm)
     ));
-    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, shots: 0, down_us: None, moves_since_tick: 0, rate: 0, started_tick: a.tick });
+    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, rounds: 0, down_us: None, moves_since_tick: 0, rate: 0, started_tick: a.tick });
     write_status(true);
 }
 
@@ -320,7 +321,7 @@ fn stop_session() {
         write_status(true);
         return;
     }
-    log(&format!("recording stopped after {:.1} min, {} mouse reports, {} shots", mins, count, sess.shots));
+    log(&format!("recording stopped after {:.1} min, {} mouse reports, about {} rounds", mins, count, sess.rounds));
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let entry = store::SessionEntry { stem, meta: store::load_meta(&path), size: 0, rec: path };
     match store::analyse_session(&a.base, &entry) {
@@ -354,15 +355,17 @@ fn write_status(force: bool) {
     st.version = env!("CARGO_PKG_VERSION").into();
     st.game = a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default();
     st.open_game = a.open_game.clone();
-    st.unknown = a.unknown.clone();
     st.paused = a.paused;
+    st.front_title = a.front.0.clone();
+    st.front_class = a.front.1.clone();
+    st.recent = a.recent.clone();
     if let Some(sess) = &a.session {
         st.state = "recording".into();
         st.game = sess.game.name.clone();
         st.file = sess.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         st.secs = (a.tick - sess.started_tick) / 4;
         st.reports_per_s = sess.rate;
-        st.shots = sess.shots;
+        st.shots = sess.rounds;
         st.mb = sess.writer.count as f64 * 10.0 / 1e6;
         st.device = a.device_names.first().cloned().unwrap_or_default();
     } else if a.test.is_some() {
@@ -374,7 +377,7 @@ fn write_status(force: bool) {
     } else {
         st.state = "idle".into();
     }
-    let key = format!("{}{}{}{}", st.state, st.game_in_front, st.secs, st.game);
+    let key = format!("{}{}{}{}{}", st.state, st.game_in_front, st.secs, st.game, st.front_title);
     if force || key != a.last_status || a.tick % 8 == 0 {
         a.last_status = key;
         store::write_status(&a.base, &st);
@@ -428,13 +431,27 @@ fn on_timer() {
         if a.paused && a.tick - a.front_tick > 360 {
             a.paused = false;
         }
-        if games::maybe_a_game(&title, &class) {
-            store::note_unknown(&mut a.unknown, &title);
-        }
         // only look around while no game is in front, every 2 seconds
         if a.tick % 8 == 0 {
             a.open_game = if a.session.is_none() { find_open_game(&a.cfg) } else { String::new() };
         }
+    }
+    // remember what came to the front, so the window can show why a game was or wasn't recognised
+    let short: String = title.chars().take(120).collect();
+    // (not the desktop, the taskbar or the Alt+Tab switcher, which come between)
+    let counts = !short.trim().is_empty() && !short.starts_with("Aim Lens") && !games::windows_shell(&class);
+    if counts && (short.clone(), class.clone()) != a.front {
+        let rw = store::RecentWindow { title: short.clone(), class: class.clone(), game: a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default(), ignored: games::never_a_game(&title, &class) };
+        a.recent.retain(|w| !(w.title == rw.title && w.class == rw.class));
+        if !rw.game.is_empty() {
+            log(&format!("{} came to the front (window class {})", rw.game, class));
+        }
+        a.recent.insert(0, rw);
+        a.recent.truncate(12);
+    }
+    // the window itself doesn't count: show the last other window
+    if counts {
+        a.front = (short, class.clone());
     }
     // while recording, "in front" means the game being recorded is in front
     let is_game = match &a.session {
@@ -494,7 +511,7 @@ fn on_raw(lparam: LPARAM) {
     if r.buttons & RI_LEFT_UP != 0 {
         flags |= rec::L_UP;
         if let Some(d) = sess.down_us.take() {
-            sess.shots += analysis::shots_in_hold((t_us - d) as f64 / 1000.0, sess.game.rpm);
+            sess.rounds += analysis::rounds_in_hold((t_us - d) as f64 / 1000.0, sess.game.rpm) as u64;
         }
     }
     if r.buttons & RI_RIGHT_DOWN != 0 {
@@ -673,7 +690,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         let a = Box::new(App {
             hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
             qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, check: None,
-            game_in_front: None, open_game: String::new(), unknown: Vec::new(), paused: false, front_tick: 0, taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
+            game_in_front: None, open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
         });
         APP = Box::into_raw(a);
         let cls = wide("AimLensMain");

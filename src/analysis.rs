@@ -28,15 +28,16 @@ pub struct Settings {
     /// Holding the right button aims down sights in this game. When it
     /// doesn't (CS2, Overwatch), right-button time is treated as normal aim.
     pub right_ads: bool,
-    /// Rounds per minute while the left button is held; 0 = one shot a click.
+    /// Fire rate of the main weapon in rounds per minute, so a held trigger
+    /// counts as the rounds it fires. 0 = one round per click (semi-auto).
     pub rpm: f64,
 }
 
-/// Shots fired by holding the trigger this long: the first one at once, then
-/// one more each time the weapon's fire rate allows it.
-pub fn shots_in_hold(held_ms: f64, rpm: f64) -> u64 {
-    if rpm > 0.0 && held_ms > 0.0 {
-        1 + (held_ms * rpm / 60_000.0) as u64
+/// Rounds fired by holding the trigger this long: one at the press, then one
+/// every 60000/rpm ms.
+pub fn rounds_in_hold(held_ms: f64, rpm: f64) -> usize {
+    if rpm.is_finite() && rpm >= 30.0 {
+        (1 + (held_ms * rpm.min(2000.0) / 60000.0).floor() as usize).min(400)
     } else {
         1
     }
@@ -158,14 +159,16 @@ pub struct Summary {
     pub n_big_turns: usize,
 
     // shots
-    /// trigger pulls: presses of the left button, held or not
     pub clicks: usize,
-    /// shots fired, estimated from how long each press was held
-    pub shots: u64,
-    /// of those, fired in sprays (presses of 200 ms or more)
-    pub spray_shots: u64,
     pub taps: usize,
     pub holds: usize,
+    /// rounds fired, estimated from how long the trigger was held and the fire rate
+    pub rounds: usize,
+    /// rounds that went off while the crosshair was flicking fast
+    pub rounds_moving: usize,
+    pub rounds_moving_pct: f64,
+    /// estimated share of rounds that missed (an estimate, not game data)
+    pub round_miss_pct: f64,
     pub click_ctx: [u64; 4],
     pub moving_shot_pct: f64,
     pub reaims: usize,
@@ -728,16 +731,28 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
     let _ = pos_at;
     sm.clicks = shots.len();
     let mut side_rates = Vec::new();
+    // rounds: a held trigger fires one round every 60000/rpm ms
+    let rpm = if set.rpm.is_finite() && set.rpm >= 30.0 { set.rpm.min(2000.0) } else { 0.0 };
+    let in_flick = |t: f64| all_flicks.iter().any(|f| t >= f.t_start_ms && t < f.t_pend_ms);
+    for &(d, u) in &shots {
+        let held = (u - d) as f64 / 1000.0;
+        let n = rounds_in_hold(held, rpm);
+        let gap = if rpm > 0.0 { 60000.0 / rpm } else { 0.0 };
+        for k in 0..n {
+            let t = d as f64 / 1000.0 + k as f64 * gap;
+            sm.rounds += 1;
+            if in_flick(t) || speed_at(t) > FLICK_PEAK_DPS {
+                sm.rounds_moving += 1;
+            }
+        }
+    }
     for (idx, &(d, u)) in shots.iter().enumerate() {
         let tm = d as f64 / 1000.0;
         let held = (u - d) as f64 / 1000.0;
-        let fired = shots_in_hold(held, set.rpm);
-        sm.shots += fired;
         if held < 200.0 {
             sm.taps += 1;
         } else {
             sm.holds += 1;
-            sm.spray_shots += fired;
             // side-to-side wobble while spraying
             let mut path = 0.0;
             let mut net = 0.0;
@@ -796,6 +811,12 @@ pub fn analyze(evs_all: &[Ev], set: &Settings) -> Summary {
         let flick_shots = sm.click_ctx[ClickCtx::Flicking as usize] as f64;
         let est = sm.reaims as f64 + 0.6 * flick_shots + 0.3 * sm.correcting_taps as f64;
         sm.probable_miss_pct = (est * 100.0 / sm.clicks as f64).min(100.0);
+    }
+    if sm.rounds > 0 {
+        sm.rounds_moving_pct = sm.rounds_moving as f64 * 100.0 / sm.rounds as f64;
+        // re-aims and correcting taps are single shots; moving rounds miss often
+        let est = sm.reaims as f64 + 0.3 * sm.correcting_taps as f64 + 0.6 * sm.rounds_moving as f64;
+        sm.round_miss_pct = (est * 100.0 / sm.rounds as f64).min(100.0);
     }
     sm.spray_side_dps = median(&mut side_rates);
 
@@ -1003,26 +1024,23 @@ mod tests {
         Ev { t_us: ms * 1000, dx, dy: 0, flags: flags | rec::FOCUS, dev: 0 }
     }
     #[test]
-    fn held_trigger_counts_as_many_shots() {
-        assert_eq!(shots_in_hold(1000.0, 0.0), 1);
-        assert_eq!(shots_in_hold(50.0, 600.0), 1);
-        assert_eq!(shots_in_hold(1000.0, 600.0), 11);
-        // one tap and one spray of a second
-        let mut evs = vec![ev(100, 1, 0), ev(1000, 0, rec::L_DOWN), ev(1050, 0, rec::L_UP), ev(2000, 0, rec::L_DOWN), ev(3000, 0, rec::L_UP)];
-        let mut set = Settings::new(800.0, 6.0, 100.0);
-        let s = analyze(&evs, &set);
-        assert_eq!((s.clicks, s.shots), (2, 2));
-        set.rpm = 600.0;
-        let s = analyze(&evs, &set);
-        assert_eq!((s.clicks, s.taps, s.holds, s.shots, s.spray_shots), (2, 1, 1, 12, 11));
+    fn a_lost_release_is_not_a_long_spray() {
+        assert_eq!(rounds_in_hold(1000.0, 0.0), 1);
+        assert_eq!(rounds_in_hold(50.0, 600.0), 1);
+        assert_eq!(rounds_in_hold(1000.0, 600.0), 11);
         // the game loses the front mid-spray, then a click minutes later is
         // released in the game: that isn't a spray lasting minutes
-        evs.push(ev(4000, 0, rec::L_DOWN));
-        evs.push(Ev { flags: rec::L_UP, ..ev(4500, 0, 0) });
-        evs.push(Ev { flags: rec::L_DOWN, ..ev(200_000, 0, 0) });
-        evs.push(ev(200_080, 0, rec::L_UP));
+        let evs = [
+            ev(100, 1, 0),
+            ev(4000, 0, rec::L_DOWN),
+            Ev { flags: rec::L_UP, ..ev(4500, 0, 0) },
+            Ev { flags: rec::L_DOWN, ..ev(200_000, 0, 0) },
+            ev(200_080, 0, rec::L_UP),
+        ];
+        let mut set = Settings::new(800.0, 6.0, 100.0);
+        set.rpm = 600.0;
         let s = analyze(&evs, &set);
-        assert_eq!((s.clicks, s.shots), (3, 18));
+        assert_eq!((s.clicks, s.rounds), (1, 6));
     }
     #[test]
     fn spray_wobble_uses_the_ads_multiplier() {
@@ -1107,6 +1125,29 @@ mod tests {
         let s2 = analyze(&evs, &set2);
         assert_eq!(s2.n_aimed_flicks, 0);
         assert!(!s2.flick_basis_shots);
+    }
+    #[test]
+    fn held_trigger_counts_rounds() {
+        // a 1-second hold at 600 rounds per minute is 11 rounds (one at the press, then every 100 ms)
+        let mut set = Settings::new(800.0, 6.0, 100.0);
+        let mut evs = Vec::new();
+        let mut t = 0u64;
+        for i in 0..4000u64 {
+            t += 1000;
+            evs.push(Ev { t_us: t, dx: if i % 2 == 0 { 1 } else { -1 }, dy: 0, flags: rec::FOCUS, dev: 0 });
+        }
+        evs.push(Ev { t_us: 1_000_000, dx: 0, dy: 0, flags: rec::FOCUS | rec::L_DOWN, dev: 0 });
+        evs.push(Ev { t_us: 2_000_000, dx: 0, dy: 0, flags: rec::FOCUS | rec::L_UP, dev: 0 });
+        evs.push(Ev { t_us: 3_000_000, dx: 0, dy: 0, flags: rec::FOCUS | rec::L_DOWN, dev: 0 });
+        evs.push(Ev { t_us: 3_050_000, dx: 0, dy: 0, flags: rec::FOCUS | rec::L_UP, dev: 0 });
+        evs.sort_by_key(|e| e.t_us);
+        set.rpm = 600.0;
+        let s = analyze(&evs, &set);
+        assert_eq!(s.clicks, 2);
+        assert_eq!(s.rounds, 12, "{}", s.rounds);
+        set.rpm = 0.0;
+        let s = analyze(&evs, &set);
+        assert_eq!(s.rounds, 2);
     }
     #[test]
     fn high_sens_overshoots() {
