@@ -338,9 +338,7 @@ pub fn lines(ui: &mut Ui, id: &str, series: Vec<Series>, o: LineOpts) {
 }
 
 pub fn trim_num(v: f64) -> String {
-    if v.abs() >= 100.0 || v == 0.0 {
-        format!("{:.0}", v)
-    } else if v.abs() >= 10.0 {
+    if v.abs() >= 10.0 || v == 0.0 {
         format!("{:.0}", v)
     } else if v.abs() >= 1.0 {
         format!("{:.1}", v)

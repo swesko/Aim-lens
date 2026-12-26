@@ -155,14 +155,15 @@ fn header(st: &mut Studio, ui: &mut Ui) {
             st.show_recent = true;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let busy = matches!(s.state.as_str(), "aimtest" | "check");
-            if ui.add_enabled(!busy && s.state != "recording", egui::Button::new("Aim test")).on_hover_text("Three blind rounds at your sensitivity, 15% lower and 15% higher. Not while a game is open.").clicked() {
+            let state = if alive { s.state.as_str() } else { "" };
+            let busy = matches!(state, "aimtest" | "check");
+            if ui.add_enabled(!busy && state != "recording", egui::Button::new("Aim test")).on_hover_text("Three blind rounds at your sensitivity, 15% lower and 15% higher. Not while a game is open.").clicked() {
                 st.send(CMD_AIMTEST);
             }
-            if ui.add_enabled(!busy && s.state != "recording", egui::Button::new("Check mouse")).on_hover_text("Measures how often your mouse really reports, in about 4 seconds").clicked() {
+            if ui.add_enabled(!busy && state != "recording", egui::Button::new("Check mouse")).on_hover_text("Measures how often your mouse really reports, in about 4 seconds").clicked() {
                 st.send(CMD_CHECK);
             }
-            if s.state == "recording" {
+            if state == "recording" {
                 if ui.add(egui::Button::new(RichText::new("Stop recording").color(INK)).fill(hex(0x7a2326))).clicked() {
                     st.send(CMD_STOP);
                 }
@@ -352,10 +353,18 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         let mt = if d.moving_shot_pct > 30.0 { WARN } else { GOOD };
         kpi(&mut c[2], "Fired while still moving", &format!("{:.0}%", d.moving_shot_pct), &format!("~{} rounds · {} pulls", d.rounds.max(d.shots), d.shots), Some(mt));
         kpi(&mut c[3], "Settle after a flick", &format!("{:.0} ms", d.median_settle_ms), &format!("typical flick {:.0}°", d.median_flick_deg), None);
-        let (sig, note, t) = match store::read_mouse_check(&st.base) {
-            Some((hz, steady, _)) if d.signal_throttled => (format!("{:.0} Hz", hz), format!("mouse check · {:.0}% on time", steady), if hz <= 125.0 { CRIT } else { GOOD }),
+        let (sig, note, t) = match st.mouse_check.as_ref() {
+            Some((hz, steady, _)) if d.signal_throttled => (
+                format!("{:.0} Hz", hz),
+                format!("mouse check · {:.0}% on time", steady),
+                if *hz < 400.0 { CRIT } else if *steady < 92.0 { WARN } else { GOOD },
+            ),
             None if d.signal_throttled => ("?".to_string(), "run Check mouse once".to_string(), MUTED),
-            _ => (format!("{:.0} Hz", d.poll_hz), format!("{:.0}% on time", d.poll_steady_pct), GOOD),
+            _ => (
+                format!("{:.0} Hz", d.poll_hz),
+                format!("{:.0}% on time", d.poll_steady_pct),
+                if d.poll_steady_pct < 80.0 { CRIT } else if d.poll_steady_pct < 92.0 { WARN } else { GOOD },
+            ),
         };
         kpi(&mut c[4], "Mouse signal", &sig, &note, Some(t));
     });
@@ -385,11 +394,12 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
 
     // sensitivity trade-off with a live slider
     card(ui, "Try a different sensitivity", "Your hand wobble stays the same in millimetres; what changes is how far it moves the crosshair. Lower sensitivity = steadier crosshair, but more arm for big turns.", |ui| {
+        let sens0 = d.sens.max(1e-6);
         ui.horizontal(|ui| {
             ui.label("Sensitivity");
-            let mut s = d.sens * st.try_mult;
-            if ui.add(egui::Slider::new(&mut s, (d.sens * 0.5)..=(d.sens * 1.5)).fixed_decimals(if d.sens < 1.0 { 3 } else { 2 })).changed() {
-                st.try_mult = (s / d.sens).clamp(0.5, 1.5);
+            let mut s = sens0 * st.try_mult;
+            if ui.add(egui::Slider::new(&mut s, (sens0 * 0.5)..=(sens0 * 1.5)).fixed_decimals(if sens0 < 1.0 { 3 } else { 2 })).changed() {
+                st.try_mult = (s / sens0).clamp(0.5, 1.5);
             }
             if ui.small_button("back to mine").clicked() {
                 st.try_mult = 1.0;
@@ -398,14 +408,13 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         let m = st.try_mult;
         let head = d.shake_head_pct * m;
         let yaw = yaw_of(&d);
-        let cm180 = cm_per_360(d.dpi, d.sens * m, yaw) / 2.0;
+        let cm180 = cm_per_360(d.dpi, sens0 * m, yaw) / 2.0;
         ui.columns(3, |c| {
             kpi(&mut c[0], "Crosshair wobble", &format!("{:.0}% of a head", head), &format!("now {:.0}%", d.shake_head_pct), Some(if head > 60.0 { CRIT } else if head > 35.0 { WARN } else { GOOD }));
-            kpi(&mut c[1], "Mouse travel for a 180° turn", &format!("{:.1} cm", cm180), &format!("now {:.1} cm", cm_per_360(d.dpi, d.sens, yaw) / 2.0), None);
-            kpi(&mut c[2], "Full 360° turn", &format!("{:.1} cm", cm180 * 2.0), &format!("eDPI {:.0}", d.dpi * d.sens * m), None);
+            kpi(&mut c[1], "Mouse travel for a 180° turn", &format!("{:.1} cm", cm180), &format!("now {:.1} cm", cm_per_360(d.dpi, sens0, yaw) / 2.0), None);
+            kpi(&mut c[2], "Full 360° turn", &format!("{:.1} cm", cm180 * 2.0), &format!("eDPI {:.0}", d.dpi * sens0 * m), None);
         });
-        let xs: Vec<f64> = (0..=20).map(|i| d.sens * (0.5 + 0.05 * i as f64)).collect();
-        let sens0 = d.sens;
+        let xs: Vec<f64> = (0..=20).map(|i| sens0 * (0.5 + 0.05 * i as f64)).collect();
         let shake_pts: Vec<[f64; 2]> = xs.iter().map(|&x| [x, d.shake_head_pct * x / sens0]).collect();
         ui.columns(2, |c| {
             c[0].label(small("Crosshair wobble, % of a head at 30 m"));
@@ -508,9 +517,17 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
     ui.label(small("Tick sessions to compare them. Click a row to open it."));
     ui.add_space(8.0);
 
-    let cfg_games: Vec<(String, String, (f64, f64, f64, bool))> = st.cfg.games.iter().map(|g| {
+    struct GameEditInfo {
+        id: String,
+        name: String,
+        lo: f64,
+        hi: f64,
+        yaw: f64,
+        right_ads: bool,
+    }
+    let cfg_games: Vec<GameEditInfo> = st.cfg.games.iter().map(|g| {
         let (lo, hi) = g.sens_range();
-        (g.id.clone(), g.name.clone(), (lo, hi, g.yaw, g.right_ads))
+        GameEditInfo { id: g.id.clone(), name: g.name.clone(), lo, hi, yaw: g.yaw, right_ads: g.right_ads }
     }).collect();
     let mut edit_yaw = COD_YAW;
     if let Some(ed) = st.edit.as_mut() {
@@ -533,11 +550,11 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 });
                 ui.end_row();
                 ui.label("Game");
-                let gname = cfg_games.iter().find(|(i, _, _)| *i == ed.game).map(|(_, n, _)| n.clone()).unwrap_or_else(|| ed.game.clone());
+                let gname = cfg_games.iter().find(|g| g.id == ed.game).map(|g| g.name.clone()).unwrap_or_else(|| ed.game.clone());
                 egui::ComboBox::from_id_salt("edit_game").selected_text(gname).width(220.0).show_ui(ui, |ui| {
-                    for (id, n, _) in &cfg_games {
-                        if ui.selectable_label(&ed.game == id, n).clicked() {
-                            ed.game = id.clone();
+                    for g in &cfg_games {
+                        if ui.selectable_label(ed.game == g.id, &g.name).clicked() {
+                            ed.game = g.id.clone();
                         }
                     }
                 });
@@ -545,9 +562,9 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 ui.label("Mouse DPI");
                 ui.add(egui::Slider::new(&mut ed.dpi, 100.0..=6400.0).logarithmic(true).step_by(50.0).fixed_decimals(0));
                 ui.end_row();
-                let (lo, hi, yaw, right) = cfg_games.iter().find(|(i, _, _)| *i == ed.game).map(|(_, _, g)| *g).unwrap_or((0.5, 20.0, COD_YAW, true));
+                let (lo, hi, yaw, right) = cfg_games.iter().find(|g| g.id == ed.game).map(|g| (g.lo, g.hi, g.yaw, g.right_ads)).unwrap_or((0.5, 20.0, COD_YAW, true));
                 ui.label("Sensitivity");
-                let (lo, hi) = (lo.min(ed.sens), hi.max(ed.sens));
+                let (lo, hi) = (lo.min(ed.sens).max(1e-4), hi.max(ed.sens));
                 ui.add(egui::Slider::new(&mut ed.sens, lo..=hi).logarithmic(true).step_by(0.001).max_decimals(3));
                 ui.end_row();
                 ui.label("Fire rate");
@@ -588,29 +605,51 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 m.note = ed.note.trim().to_string();
                 m.accuracy = if ed.has_acc { Some((ed.accuracy * 10.0).round() / 10.0) } else { None };
                 // analyse again only when something that changes the numbers changed
-                let d = m.data.clone().unwrap_or_default();
-                let same = m.game.clone().unwrap_or_else(|| game_id_of(&d)) == ed.game
-                    && (d.dpi - ed.dpi).abs() < 1e-9
-                    && (d.sens - ed.sens).abs() < 1e-9
-                    && (d.ads - ed.ads).abs() < 1e-9
-                    && (d.rpm - ed.rpm).abs() < 1e-9
-                    && m.data.is_some();
-                if !same {
-                    m.game = Some(ed.game.clone());
-                    m.dpi = Some(ed.dpi);
-                    m.sens = Some(ed.sens);
-                    m.ads = Some(ed.ads);
-                    // left alone, it keeps following the game's setting
-                    if m.data.is_none() || (d.rpm - ed.rpm).abs() >= 1e-9 {
-                        m.rpm = Some(ed.rpm);
+                let reanalyse = if let Some(d) = m.data.clone() {
+                    let same = m.game.clone().unwrap_or_else(|| game_id_of(&d)) == ed.game
+                        && (d.dpi - ed.dpi).abs() < 1e-9
+                        && (d.sens - ed.sens).abs() < 1e-9
+                        && (d.ads - ed.ads).abs() < 1e-9
+                        && (d.rpm - ed.rpm).abs() < 1e-9;
+                    if !same {
+                        m.game = Some(ed.game.clone());
+                        m.dpi = Some(ed.dpi);
+                        m.sens = Some(ed.sens);
+                        m.ads = Some(ed.ads);
+                        // left alone, it keeps following the game's setting
+                        if (d.rpm - ed.rpm).abs() >= 1e-9 {
+                            m.rpm = Some(ed.rpm);
+                        }
+                        m.data = None;
+                        st.failed.remove(&ed.stem);
                     }
-                    m.data = None;
-                    st.failed.remove(&ed.stem);
-                }
+                    !same
+                } else {
+                    // unanalysed session: only override settings if they differ from what start_edit seeded
+                    let init_game = m.game.clone().unwrap_or_else(|| "cod".into());
+                    let g = st.cfg.game(&init_game).cloned().unwrap_or_else(|| st.cfg.main_game().clone());
+                    let init_rpm = m.rpm.unwrap_or(g.rpm);
+                    let touched = ed.game != init_game
+                        || (ed.dpi - st.cfg.dpi).abs() >= 1e-9
+                        || (ed.sens - g.sens).abs() >= 1e-9
+                        || (ed.ads - g.ads).abs() >= 1e-9
+                        || (ed.rpm - init_rpm).abs() >= 1e-9;
+                    if touched {
+                        m.game = Some(ed.game.clone());
+                        m.dpi = Some(ed.dpi);
+                        m.sens = Some(ed.sens);
+                        m.ads = Some(ed.ads);
+                        if (ed.rpm - init_rpm).abs() >= 1e-9 {
+                            m.rpm = Some(ed.rpm);
+                        }
+                        st.failed.remove(&ed.stem);
+                    }
+                    touched
+                };
                 store::save_meta(&e.rec, &m);
                 store::log(&st.base, "window", &format!("session {} saved: {}, DPI {}, sens {:.3}, ADS {:.2}, {:.0} rounds per minute, in-game accuracy {}", e.stem, ed.game, ed.dpi, ed.sens, ed.ads, ed.rpm, m.accuracy.map(|a| format!("{a}%")).unwrap_or_else(|| "not given".into())));
                 st.reload();
-                if !same {
+                if reanalyse {
                     if let Some(e2) = st.entry(&ed.stem).cloned() {
                         st.analyse(vec![e2]);
                     }
@@ -727,18 +766,19 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
 
     // side-by-side numbers
     card(ui, "Side by side", "Green marks the better value in each row.", |ui| {
-        let rows: Vec<(&str, Box<dyn Fn(&SessionData) -> f64>, &str, bool)> = vec![
-            ("Flicks past the target", Box::new(|d| d.over_pct), "%", false),
-            ("Flicks stopped short", Box::new(|d| d.under_pct), "%", false),
-            ("Flicks landed close", Box::new(|d| d.clean_pct), "%", true),
-            ("Time to settle after a flick", Box::new(|d| d.median_settle_ms), " ms", false),
-            ("Hand wobble", Box::new(|d| d.shake_mm), " mm", false),
-            ("Crosshair wobble (% of a head)", Box::new(|d| d.shake_head_pct), "%", false),
-            ("Fired while still moving", Box::new(|d| d.moving_shot_pct), "%", false),
-            ("Estimated misses", Box::new(|d| d.probable_miss_pct), "%", false),
-            ("Rounds fired while flicking", Box::new(|d| d.rounds_moving_pct), "%", false),
-            ("Rounds per minute (estimated)", Box::new(|d| d.rounds.max(d.shots) as f64 / d.minutes.max(0.1)), "", true),
-            ("cm per 360°", Box::new(|d| d.cm360), " cm", true),
+        type CmpRow = (&'static str, fn(&SessionData) -> f64, &'static str, bool);
+        let rows: &[CmpRow] = &[
+            ("Flicks past the target", |d| d.over_pct, "%", false),
+            ("Flicks stopped short", |d| d.under_pct, "%", false),
+            ("Flicks landed close", |d| d.clean_pct, "%", true),
+            ("Time to settle after a flick", |d| d.median_settle_ms, " ms", false),
+            ("Hand wobble", |d| d.shake_mm, " mm", false),
+            ("Crosshair wobble (% of a head)", |d| d.shake_head_pct, "%", false),
+            ("Fired while still moving", |d| d.moving_shot_pct, "%", false),
+            ("Estimated misses", |d| d.probable_miss_pct, "%", false),
+            ("Rounds fired while flicking", |d| d.rounds_moving_pct, "%", false),
+            ("Rounds per minute (estimated)", |d| d.rounds.max(d.shots) as f64 / d.minutes.max(0.1), "", true),
+            ("cm per 360°", |d| d.cm360, " cm", true),
         ];
         egui::Grid::new("cmp").striped(true).spacing(vec2(22.0, 6.0)).show(ui, |ui| {
             ui.label("");
@@ -746,13 +786,13 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
                 ui.label(RichText::new(n).color(*c).strong());
             }
             ui.end_row();
-            for (label, f, unit, higher_better) in &rows {
-                ui.label(RichText::new(*label).color(INK2));
+            for &(label, f, unit, higher_better) in rows {
+                ui.label(RichText::new(label).color(INK2));
                 let vals: Vec<f64> = named.iter().map(|(_, _, d)| f(d)).collect();
-                let best = if *higher_better { vals.iter().cloned().fold(f64::MIN, f64::max) } else { vals.iter().cloned().fold(f64::MAX, f64::min) };
-                let neutral = *label == "cm per 360°" || label.starts_with("Rounds per minute");
+                let best = if higher_better { vals.iter().cloned().fold(f64::MIN, f64::max) } else { vals.iter().cloned().fold(f64::MAX, f64::min) };
+                let neutral = label == "cm per 360°" || label.starts_with("Rounds per minute");
                 for v in &vals {
-                    let txt = match *unit {
+                    let txt = match unit {
                         " mm" => format!("{:.2}{}", v, unit),
                         "%" | " ms" => format!("{:.0}{}", v, unit),
                         _ => format!("{}{}", trim_num(*v), unit),
@@ -868,30 +908,26 @@ fn trends(st: &mut Studio, ui: &mut Ui) {
     let series = |f: &dyn Fn(&SessionData) -> f64| -> Vec<[f64; 2]> { ds.iter().enumerate().map(|(i, (_, d))| [i as f64, f(d)]).collect() };
     ui.columns(2, |c| {
         card(&mut c[0], "Flicks", "Past the target vs stopped short", |ui| {
-            let xf = xf.clone();
             lines(ui, "tr_fl", vec![Series::new("past", S2, series(&|d| d.over_pct)).points(), Series::new("short", S1, series(&|d| d.under_pct)).points(), Series::new("close", S3, series(&|d| d.clean_pct)).points()], LineOpts {
-                height: 210.0, x_fmt: Box::new(move |x| xf(x)), y_unit: "%", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: true, x_whole: true, hide_y: false,
+                height: 210.0, x_fmt: Box::new(xf.clone()), y_unit: "%", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: true, x_whole: true, hide_y: false,
             });
         });
         card(&mut c[1], "Hand wobble", "Millimetres of hand movement in slow aim (lower is steadier)", |ui| {
-            let xf = xf.clone();
             lines(ui, "tr_sh", vec![Series::new("wobble", S7, series(&|d| d.shake_mm)).points().fill()], LineOpts {
-                height: 210.0, x_fmt: Box::new(move |x| xf(x)), y_unit: " mm", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: false, x_whole: true, hide_y: false,
+                height: 210.0, x_fmt: Box::new(xf.clone()), y_unit: " mm", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: false, x_whole: true, hide_y: false,
             });
         });
     });
     ui.add_space(10.0);
     ui.columns(2, |c| {
         card(&mut c[0], "Shot timing", "Fired while still moving, and estimated misses", |ui| {
-            let xf = xf.clone();
             lines(ui, "tr_sh2", vec![Series::new("fired moving", S4, series(&|d| d.moving_shot_pct)).points(), Series::new("est. misses", CRIT, series(&|d| d.probable_miss_pct)).points()], LineOpts {
-                height: 210.0, x_fmt: Box::new(move |x| xf(x)), y_unit: "%", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: true, x_whole: true, hide_y: false,
+                height: 210.0, x_fmt: Box::new(xf.clone()), y_unit: "%", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: true, x_whole: true, hide_y: false,
             });
         });
         card(&mut c[1], "Settle time", "Typical time to stop after a flick", |ui| {
-            let xf = xf.clone();
             lines(ui, "tr_set", vec![Series::new("settle", S3, series(&|d| d.median_settle_ms)).points()], LineOpts {
-                height: 210.0, x_fmt: Box::new(move |x| xf(x)), y_unit: " ms", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: false, x_whole: true, hide_y: false,
+                height: 210.0, x_fmt: Box::new(xf.clone()), y_unit: " ms", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: false, x_whole: true, hide_y: false,
             });
         });
     });
@@ -931,9 +967,8 @@ fn accuracy_card(ui: &mut Ui, ds: &[(String, SessionData)], accs: &[Option<f64>]
         }
         let game_pts: Vec<[f64; 2]> = with.iter().map(|&(i, v)| [i as f64, v]).collect();
         let est_pts: Vec<[f64; 2]> = ds.iter().enumerate().map(|(i, (_, d))| [i as f64, 100.0 - if d.rounds > 0 { d.round_miss_pct } else { d.probable_miss_pct }]).collect();
-        let xf = xf.clone();
         lines(ui, "tr_acc", vec![Series::new("in-game accuracy", GOOD, game_pts).points(), Series::new("Aim Lens est. hits", S1, est_pts).points()], LineOpts {
-            height: 210.0, x_fmt: Box::new(move |x| xf(x)), y_unit: "%", vlines: changes.to_vec(), y_min: Some(0.0), y_max: Some(100.0), legend: true, x_whole: true, hide_y: false,
+            height: 210.0, x_fmt: Box::new(xf.clone()), y_unit: "%", vlines: changes.to_vec(), y_min: Some(0.0), y_max: Some(100.0), legend: true, x_whole: true, hide_y: false,
         });
         // which Aim Lens number moves with the game's accuracy?
         let acc: Vec<f64> = with.iter().map(|&(_, v)| v).collect();
@@ -953,7 +988,7 @@ fn accuracy_card(ui: &mut Ui, ds: &[(String, SessionData)], accs: &[Option<f64>]
             ui.label(small(format!("With {} session(s) that have an accuracy, it's too early to see what moves with it. Aim Lens starts comparing at 4.", with.len())));
             return;
         }
-        ok.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
+        ok.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
         let strength = |r: f64| if r.abs() >= 0.7 { "strongly" } else if r.abs() >= 0.4 { "clearly" } else { "only weakly" };
         let (n, r) = ok[0];
         let dir = if r < 0.0 { "your accuracy was lower" } else { "your accuracy was higher" };
@@ -979,7 +1014,7 @@ fn aimtests(st: &mut Studio, ui: &mut Ui) {
     });
     ui.label(small(format!("Real hits and misses. Three blind rounds: your {} sensitivity, 15% lower and 15% higher. Play it outside the game, on a few different days. The main game is set under Settings.", st.cfg.main_game().name)));
     ui.add_space(8.0);
-    let rows = store::read_csv(&st.base.join("aimtest_history.csv"));
+    let rows = &st.aimtest_history;
     if rows.is_empty() {
         card(ui, "", "", |ui| ui.label("No aim test yet."));
         return;
@@ -1045,14 +1080,14 @@ fn mouse(st: &mut Studio, ui: &mut Ui) {
     });
     ui.label(small("While a game is in front, Windows hands background programs the mouse in bundles of about 125 a second to keep the game smooth. Nothing is lost and the game gets every report, but a recording can't show your mouse's real rate. Check mouse measures it with Aim Lens in front, in about 4 seconds."));
     ui.add_space(8.0);
-    match store::read_mouse_check(&st.base) {
+    match st.mouse_check.as_ref() {
         Some((hz, steady, date)) => {
             ui.columns(3, |c| {
-                kpi(&mut c[0], "Reports per second", &format!("{:.0} Hz", hz), &date, Some(if hz <= 125.0 { CRIT } else { GOOD }));
-                kpi(&mut c[1], "On time", &format!("{:.0}%", steady), "share of reports at the normal gap", Some(if steady >= 92.0 { GOOD } else { WARN }));
-                let (verdict, note) = if hz <= 125.0 {
+                kpi(&mut c[0], "Reports per second", &format!("{:.0} Hz", hz), date, Some(if *hz < 400.0 { CRIT } else { GOOD }));
+                kpi(&mut c[1], "On time", &format!("{:.0}%", steady), "share of reports at the normal gap", Some(if *steady >= 92.0 { GOOD } else { WARN }));
+                let (verdict, note) = if *hz < 400.0 {
                     ("Too slow", "set 1000 Hz in your mouse software")
-                } else if steady < 85.0 {
+                } else if *steady < 85.0 {
                     ("Uneven", "try another USB port, keep a dongle close")
                 } else {
                     ("Steady", "not a cause of judder")
@@ -1064,7 +1099,7 @@ fn mouse(st: &mut Studio, ui: &mut Ui) {
             card(ui, "", "", |ui| ui.label("No mouse check yet. Click Check mouse and move the mouse in big, fast circles until the bar fills."));
         }
     }
-    let rows = store::read_csv(&st.base.join("mousecheck_history.csv"));
+    let rows = &st.mousecheck_history;
     if !rows.is_empty() {
         ui.add_space(10.0);
         card(ui, "All checks", "", |ui| {
@@ -1195,7 +1230,7 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
                     });
                     ui.end_row();
                     let (lo, hi) = g.sens_range();
-                    let (lo, hi) = (lo.min(g.sens), hi.max(g.sens));
+                    let (lo, hi) = (lo.min(g.sens).max(1e-4), hi.max(g.sens));
                     ui.label(b.map(|b| b.sens_label).unwrap_or("Sensitivity"));
                     changed |= ui.add(egui::Slider::new(&mut g.sens, lo..=hi).logarithmic(true).step_by(0.001).max_decimals(3)).changed();
                     ui.end_row();
@@ -1362,6 +1397,3 @@ fn log(st: &mut Studio, ui: &mut Ui) {
         }
     });
 }
-
-#[allow(dead_code)]
-fn unused(_: Margin) {}

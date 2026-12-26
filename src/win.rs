@@ -127,7 +127,7 @@ fn read_raw(lparam: LPARAM) -> Option<Raw> {
             dx: m.lLastX,
             dy: m.lLastY,
             buttons: m.Anonymous.Anonymous.usButtonFlags,
-            absolute: (m.usFlags as u16) & MOUSE_ABSOLUTE != 0,
+            absolute: m.usFlags & MOUSE_ABSOLUTE != 0,
         })
     }
 }
@@ -309,8 +309,12 @@ fn stop_by_hand() {
 
 fn stop_session() {
     let a = app();
-    let Some(sess) = a.session.take() else { return };
+    let Some(mut sess) = a.session.take() else { return };
     unregister_mouse();
+    if let Some(d) = sess.down_us.take() {
+        let now_us = ((qpc() - sess.start_qpc) as i128 * 1_000_000 / a.qpc_freq as i128).max(0) as u64;
+        sess.rounds += analysis::rounds_in_hold(now_us.saturating_sub(d) as f64 / 1000.0, sess.game.rpm) as u64;
+    }
     let count = sess.writer.count;
     let path = sess.path.clone();
     let _ = sess.writer.finish();
@@ -377,8 +381,8 @@ fn write_status(force: bool) {
     } else {
         st.state = "idle".into();
     }
-    let key = format!("{}{}{}{}{}", st.state, st.game_in_front, st.secs, st.game, st.front_title);
-    if force || key != a.last_status || a.tick % 8 == 0 {
+    let key = format!("{}{}{}{}{}{}{}", st.state, st.game_in_front, st.secs, st.game, st.front_title, st.open_game, st.paused);
+    if force || key != a.last_status || a.tick.is_multiple_of(8) {
         a.last_status = key;
         store::write_status(&a.base, &st);
     }
@@ -417,7 +421,7 @@ fn on_timer() {
     let a = app();
     a.tick += 1;
     // settings changed in Studio take effect here
-    if a.tick % 8 == 0 && a.session.is_none() {
+    if a.tick.is_multiple_of(8) && a.session.is_none() {
         a.cfg = Config::load(&a.base);
     }
     // what is in front? (window title and class only, no access to the game process)
@@ -432,7 +436,7 @@ fn on_timer() {
             a.paused = false;
         }
         // only look around while no game is in front, every 2 seconds
-        if a.tick % 8 == 0 {
+        if a.tick.is_multiple_of(8) {
             a.open_game = if a.session.is_none() { find_open_game(&a.cfg) } else { String::new() };
         }
     }
@@ -480,7 +484,7 @@ fn on_timer() {
         }
     }
     if let Some(sess) = a.session.as_mut() {
-        if a.tick % 4 == 0 {
+        if a.tick.is_multiple_of(4) {
             sess.rate = sess.moves_since_tick;
             sess.moves_since_tick = 0;
         }
@@ -502,16 +506,19 @@ fn on_raw(lparam: LPARAM) {
             a.devices.len().saturating_sub(1)
         }
     };
-    let t_us = ((qpc() - sess.start_qpc) as i128 * 1_000_000 / a.qpc_freq as i128) as u64;
+    let t_us = ((qpc() - sess.start_qpc) as i128 * 1_000_000 / a.qpc_freq as i128).max(0) as u64;
     let mut flags = a.cur_flags;
+    let aiming_now = (flags & rec::FOCUS != 0) && (flags & rec::CURSOR_VISIBLE == 0);
     if r.buttons & RI_LEFT_DOWN != 0 {
         flags |= rec::L_DOWN;
-        sess.down_us = Some(t_us);
+        if aiming_now {
+            sess.down_us = Some(t_us);
+        }
     }
     if r.buttons & RI_LEFT_UP != 0 {
         flags |= rec::L_UP;
         if let Some(d) = sess.down_us.take() {
-            sess.rounds += analysis::rounds_in_hold((t_us - d) as f64 / 1000.0, sess.game.rpm) as u64;
+            sess.rounds += analysis::rounds_in_hold(t_us.saturating_sub(d) as f64 / 1000.0, sess.game.rpm) as u64;
         }
     }
     if r.buttons & RI_RIGHT_DOWN != 0 {
@@ -678,6 +685,7 @@ pub fn run(base: PathBuf, open_window: bool) {
             return;
         }
         let hinst = GetModuleHandleW(null());
+        #[allow(clippy::manual_dangling_ptr)] // Win32 MAKEINTRESOURCEW(1)
         let mut icon = LoadIconW(hinst, 1 as *const u16);
         if icon.is_null() {
             icon = LoadIconW(null_mut(), IDI_APPLICATION);
@@ -805,7 +813,7 @@ fn start_test() {
     log(&format!("aim test started ({}, sens {})", game.name, fmt(game.sens)));
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let mut rng = Rng::new(qpc() as u64);
-    let mut mults = vec![0.85, 1.0, 1.15];
+    let mut mults = [0.85, 1.0, 1.15];
     for i in (1..mults.len()).rev() {
         let j = (rng.next() % (i as u64 + 1)) as usize;
         mults.swap(i, j);
@@ -866,7 +874,7 @@ fn test_raw(lparam: LPARAM) {
         let dpc = t.set.deg_per_count() * round.mult;
         t.yaw += r.dx as f64 * dpc;
         t.pitch = (t.pitch - r.dy as f64 * dpc).clamp(-85.0, 85.0);
-        let t_us = ((now - t.start_qpc) as i128 * 1_000_000 / freq as i128) as u64;
+        let t_us = ((now - t.start_qpc) as i128 * 1_000_000 / freq as i128).max(0) as u64;
         let mut flags = rec::FOCUS;
         if r.buttons & RI_LEFT_DOWN != 0 {
             flags |= rec::L_DOWN;
@@ -911,10 +919,10 @@ fn finish_test_results(t: &mut AimTest) {
         let set = Settings { sens: t.set.sens * r.mult, ..t.set };
         let sm = analysis::analyze(&r.evs, &set);
         let avg = if r.times.is_empty() { 0.0 } else { r.times.iter().sum::<f64>() / r.times.len() as f64 };
-        t.results.push(report::AimTestRow { label: String::new(), mult: r.mult, hits: r.hits, misses: r.misses, avg_ms: avg, over_pct: sm.over_pct });
+        t.results.push(report::AimTestRow { mult: r.mult, hits: r.hits, misses: r.misses, avg_ms: avg, over_pct: sm.over_pct });
     }
     // present in sensitivity order
-    t.results.sort_by(|a, b| a.mult.partial_cmp(&b.mult).unwrap());
+    t.results.sort_by(|a, b| a.mult.total_cmp(&b.mult));
     let mut best = 0;
     for (i, r) in t.results.iter().enumerate() {
         if report::score(r) > report::score(&t.results[best]) {
@@ -933,6 +941,8 @@ fn close_test() {
         ReleaseCapture();
         unregister_mouse();
         DestroyWindow(t.hwnd);
+        DeleteObject(t.font);
+        DeleteObject(t.font_big);
     }
     if t.state == TState::Results && !t.results.is_empty() {
         let hp = a.base.join("aimtest_history.csv");
@@ -971,6 +981,7 @@ fn paint_test(t: &mut AimTest) {
         let mdc = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, t.w, t.h);
         let old_bmp = SelectObject(mdc, bmp);
+        let old_font = SelectObject(mdc, t.font);
         let bg = CreateSolidBrush(0x001A1715);
         let full = RECT { left: 0, top: 0, right: t.w, bottom: t.h };
         FillRect(mdc, &full, bg);
@@ -1063,6 +1074,7 @@ fn paint_test(t: &mut AimTest) {
             TState::Playing => {}
         }
         BitBlt(hdc, 0, 0, t.w, t.h, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old_font);
         SelectObject(mdc, old_bmp);
         DeleteObject(bmp);
         DeleteDC(mdc);
@@ -1201,10 +1213,10 @@ fn check_raw(lparam: LPARAM) {
     if r.absolute || (r.dx == 0 && r.dy == 0) {
         return;
     }
-    let t_us = ((qpc() - c.start_qpc) as i128 * 1_000_000 / freq as i128) as u64;
+    let t_us = ((qpc() - c.start_qpc) as i128 * 1_000_000 / freq as i128).max(0) as u64;
     let fast = r.dx.unsigned_abs() + r.dy.unsigned_abs() >= 3;
-    if fast && !c.evs.is_empty() && t_us - c.last_t < 50_000 {
-        c.fast_ms += (t_us - c.last_t) as f64 / 1000.0;
+    if fast && !c.evs.is_empty() && t_us.saturating_sub(c.last_t) < 50_000 {
+        c.fast_ms += t_us.saturating_sub(c.last_t) as f64 / 1000.0;
     }
     c.last_t = t_us;
     let dev = 0u8;
@@ -1216,14 +1228,14 @@ fn check_raw(lparam: LPARAM) {
         let gap_share = sm.hiccups_per_min / (60.0 * hz.max(1.0)) * 100.0;
         store::write_mouse_check(&base, hz, sm.poll_steady_pct, gap_share, sm.glitches, &now_label(false));
         store::log(&base, "recorder", &format!("mouse check: {:.0} Hz, {:.0}% on time, {:.2}% after a long gap, {} sensor jumps", hz, sm.poll_steady_pct, gap_share, sm.glitches));
-        let verdict = if hz <= 125.0 {
-            "Your mouse sends only 125 reports a second. On a 240 Hz screen the crosshair then moves every second frame, which feels juddery. Set the polling rate (report rate) to 1000 Hz in your mouse software, then check again."
+        let verdict = if hz < 400.0 {
+            format!("Your mouse sends only {:.0} reports a second. On a fast screen (240 Hz) the crosshair then can't move smoothly on every frame, which feels juddery. Set the polling rate (report rate) to 1000 Hz in your mouse software, then check again.", hz)
         } else if sm.poll_steady_pct < 85.0 || gap_share > 1.0 {
-            "The reports arrive unevenly. Try another USB port on the back of the PC (not a hub or the front panel), keep a wireless receiver close to the mouse, and if you use 4000 or 8000 Hz, try 1000 or 2000 Hz."
+            "The reports arrive unevenly. Try another USB port on the back of the PC (not a hub or the front panel), keep a wireless receiver close to the mouse, and if you use 4000 or 8000 Hz, try 1000 or 2000 Hz.".to_string()
         } else if sm.glitches >= 3 {
-            "The rate is fine, but the sensor jumped a few times. Clean the sensor and check the mouse pad."
+            "The rate is fine, but the sensor jumped a few times. Clean the sensor and check the mouse pad.".to_string()
         } else {
-            "That's a good, steady signal. Judder isn't coming from the mouse connection."
+            "That's a good, steady signal. Judder isn't coming from the mouse connection.".to_string()
         };
         c.result = Some(format!(
             "About {:.0} reports a second, {:.0}% on time, {:.1}% after a long gap.\n\n{}\n\nEsc or the X closes this window. The result is saved in Aim Lens.",
@@ -1242,6 +1254,7 @@ fn paint_check(c: &mut MouseCheck) {
         let mdc = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
         let ob = SelectObject(mdc, bmp);
+        let old_font = SelectObject(mdc, c.font);
         let bg = CreateSolidBrush(0x00FFFFFF);
         FillRect(mdc, &rc, bg);
         DeleteObject(bg);
@@ -1270,6 +1283,7 @@ fn paint_check(c: &mut MouseCheck) {
             }
         }
         BitBlt(hdc, 0, 0, rc.right, rc.bottom, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old_font);
         SelectObject(mdc, ob);
         DeleteObject(bmp);
         DeleteDC(mdc);
@@ -1283,6 +1297,8 @@ fn close_check() {
     unsafe {
         unregister_mouse();
         DestroyWindow(c.hwnd);
+        DeleteObject(c.font);
+        DeleteObject(c.font_big);
     }
     write_status(true);
 }

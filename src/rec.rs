@@ -51,7 +51,7 @@ impl Writer {
         for (k, v) in header {
             h.push_str(k);
             h.push('=');
-            h.push_str(&v.replace('\n', " "));
+            h.push_str(&v.replace(['\r', '\n'], " "));
             h.push('\n');
         }
         out.write_all(MAGIC)?;

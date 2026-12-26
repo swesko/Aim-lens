@@ -112,6 +112,20 @@ fn parse_bool(v: &str) -> bool {
     matches!(v.trim(), "1" | "true" | "yes" | "on")
 }
 
+fn parse_pos(v: &str) -> Option<f64> {
+    v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0)
+}
+
+fn write_atomic(path: &Path, content: &str) {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::write(path, content);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 impl Config {
     pub fn load(base: &Path) -> Config {
         match std::fs::read_to_string(base.join("aimlens.ini")) {
@@ -127,12 +141,12 @@ impl Config {
             let (k, v) = (k.trim(), v.trim());
             // settings from Aim Lens 1.x and 2.0 belong to Call of Duty
             match k {
-                "dpi" => c.dpi = v.parse().unwrap_or(c.dpi),
+                "dpi" => c.dpi = parse_pos(v).unwrap_or(c.dpi),
                 "auto" => c.auto = parse_bool(v),
                 "main" => c.main = v.to_string(),
-                "sens" => c.cod().sens = v.parse().unwrap_or(6.0),
-                "ads" => c.cod().ads = v.parse().unwrap_or(1.0),
-                "fov" => c.cod().fov = v.parse().unwrap_or(100.0),
+                "sens" => c.cod().sens = parse_pos(v).unwrap_or(6.0),
+                "ads" => c.cod().ads = parse_pos(v).unwrap_or(1.0),
+                "fov" => c.cod().fov = parse_pos(v).unwrap_or(100.0),
                 "title" => {
                     if !v.is_empty() {
                         c.cod().titles = v.to_string()
@@ -154,14 +168,14 @@ impl Config {
                     let g = c.games.iter_mut().find(|g| g.id == id).unwrap();
                     match field {
                         "enabled" => g.enabled = parse_bool(v),
-                        "sens" => g.sens = v.parse().unwrap_or(g.sens),
-                        "ads" => g.ads = v.parse().unwrap_or(g.ads),
-                        "fov" => g.fov = v.parse().unwrap_or(g.fov),
+                        "sens" => g.sens = parse_pos(v).unwrap_or(g.sens),
+                        "ads" => g.ads = parse_pos(v).unwrap_or(g.ads),
+                        "fov" => g.fov = parse_pos(v).unwrap_or(g.fov),
                         "right_ads" => g.right_ads = parse_bool(v),
                         "rpm" => g.rpm = v.parse::<f64>().ok().filter(|r| r.is_finite() && *r >= 0.0).unwrap_or(g.rpm),
                         "titles" => g.titles = v.to_string(),
                         "name" if custom => g.name = v.to_string(),
-                        "yaw" if custom => g.yaw = v.parse::<f64>().ok().filter(|y| *y > 0.0 && y.is_finite()).unwrap_or(g.yaw),
+                        "yaw" if custom => g.yaw = parse_pos(v).unwrap_or(g.yaw),
                         _ => {}
                     }
                 }
@@ -183,7 +197,7 @@ impl Config {
     pub fn to_text(&self) -> String {
         let mut s = format!("dpi={}\nauto={}\nmain={}\n", self.dpi, if self.auto { 1 } else { 0 }, self.main);
         for g in &self.games {
-            let one = |s: &mut String, f: &str, v: String| s.push_str(&format!("game.{}.{}={}\n", g.id, f, v.replace('\n', " ")));
+            let one = |s: &mut String, f: &str, v: String| s.push_str(&format!("game.{}.{}={}\n", g.id, f, v.replace(['\r', '\n'], " ")));
             if g.is_custom() {
                 one(&mut s, "name", g.name.clone());
                 one(&mut s, "yaw", format!("{}", g.yaw));
@@ -201,11 +215,7 @@ impl Config {
 
     /// Saved through a temporary file, so the recorder never reads half a file.
     pub fn save(&self, base: &Path) {
-        let tmp = base.join("aimlens.ini.tmp");
-        if std::fs::write(&tmp, self.to_text()).is_ok() && std::fs::rename(&tmp, base.join("aimlens.ini")).is_err() {
-            let _ = std::fs::write(base.join("aimlens.ini"), self.to_text());
-            let _ = std::fs::remove_file(&tmp);
-        }
+        write_atomic(&base.join("aimlens.ini"), &self.to_text());
     }
 
     pub fn game(&self, id: &str) -> Option<&GameProfile> {
@@ -258,7 +268,7 @@ pub fn log(base: &Path, who: &str, msg: &str) {
         }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = writeln!(f, "{}  {:<8} {}", now_text(), who, msg.replace('\n', " "));
+        let _ = writeln!(f, "{}  {:<8} {}", now_text(), who, msg.replace(['\r', '\n'], " "));
     }
 }
 
@@ -322,10 +332,7 @@ pub fn unix_now() -> u64 {
 
 pub fn write_status(base: &Path, st: &Status) {
     if let Ok(s) = serde_json::to_string(st) {
-        let tmp = base.join("status.tmp");
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, base.join("status.json"));
-        }
+        write_atomic(&base.join("status.json"), &s);
     }
 }
 
@@ -398,6 +405,8 @@ pub struct SessionData {
     /// the mouse check result the findings were written with (0 = none)
     #[serde(default)]
     pub checked_hz: f64,
+    #[serde(default)]
+    pub checked_steady: f64,
     pub taps: usize,
     pub holds: usize,
     pub rclicks: usize,
@@ -480,10 +489,11 @@ impl SessionEntry {
     }
     /// Does it need analysing: never done, done by an older version, or done
     /// before a setting or mouse check that it depends on changed?
-    pub fn stale(&self, cfg: &Config, checked_hz: f64) -> bool {
+    pub fn stale(&self, cfg: &Config, checked_hz: f64, checked_steady: f64) -> bool {
         let Some(d) = self.meta.data.as_ref().filter(|_| self.fresh()) else { return true };
         let rpm_changed = d.rpm_from_settings && cfg.game(&d.game_id).map(|g| g.rpm != d.rpm).unwrap_or(false);
-        rpm_changed || (d.signal_throttled && d.checked_hz != checked_hz)
+        let check_changed = d.signal_throttled && (d.checked_hz != checked_hz || (checked_hz > 0.0 && (d.checked_steady - checked_steady).abs() > 0.05));
+        rpm_changed || check_changed
     }
 }
 
@@ -502,11 +512,7 @@ pub fn load_meta(rec: &Path) -> SessionMeta {
 pub fn save_meta(rec: &Path, m: &SessionMeta) {
     if let Ok(s) = serde_json::to_string_pretty(m) {
         // through a temporary file, so a crash can't leave half a file
-        let tmp = rec.with_extension("json.tmp");
-        if std::fs::write(&tmp, &s).is_ok() && std::fs::rename(&tmp, meta_path(rec)).is_err() {
-            let _ = std::fs::write(meta_path(rec), s);
-            let _ = std::fs::remove_file(&tmp);
-        }
+        write_atomic(&meta_path(rec), &s);
     }
 }
 
@@ -568,7 +574,7 @@ pub fn session_settings(base: &Path, r: &rec::Recording, meta: &SessionMeta) -> 
         }
         _ => {
             set.yaw = r.get_f64("yaw", COD_YAW);
-            own_rpm = own_rpm.or_else(|| r.header.get("rpm").and_then(|v| v.parse().ok()));
+            own_rpm = own_rpm.or_else(|| r.header.get("rpm").and_then(|v| v.parse::<f64>().ok()).filter(|r| r.is_finite() && *r >= 0.0));
             set.right_ads = r.header.get("right_ads").map(|v| parse_bool(v)).unwrap_or(true);
             let name = r.header.get("game_name").cloned().filter(|n| !n.is_empty()).or_else(|| cfg.game(&rec_game).map(|g| g.name.clone())).unwrap_or_else(|| "Call of Duty".into());
             (rec_game, name)
@@ -612,7 +618,13 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
         let mut tot: Vec<u32> = Vec::new();
         let mut over: Vec<u32> = Vec::new();
         for f in &judged {
+            if f.t_start_ms < t0 {
+                continue;
+            }
             let k = ((f.t_start_ms - t0) / 300_000.0) as usize;
+            if k >= 288 {
+                continue; // cap at 24 hours to prevent huge allocations on corrupt timestamps
+            }
             if tot.len() <= k {
                 tot.resize(k + 1, 0);
                 over.resize(k + 1, 0);
@@ -664,6 +676,7 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
         rpm: set.rpm,
         rpm_from_settings: setup.rpm_from_settings,
         checked_hz: set.checked_hz,
+        checked_steady: set.checked_steady,
         taps: sm.taps,
         holds: sm.holds,
         rclicks: sm.rclicks,
@@ -899,21 +912,50 @@ mod tests {
         let old = list_sessions(&base)[0].clone();
         let d = analyse_session(&base, &old).unwrap();
         assert!(d.rounds > d.shots, "{} {}", d.rounds, d.shots);
-        assert!(!list_sessions(&base)[0].stale(&cfg, 0.0));
+        assert!(!list_sessions(&base)[0].stale(&cfg, 0.0, 0.0));
         // a new fire rate or a mouse check makes the results stale
         cfg.games[0].rpm = 0.0;
         cfg.save(&base);
         write_mouse_check(&base, 1000.0, 99.0, 0.0, 0, "");
-        assert!(list_sessions(&base)[0].stale(&cfg, 0.0));
+        assert!(list_sessions(&base)[0].stale(&cfg, 0.0, 0.0));
         let d = analyse_session(&base, &old).unwrap();
         assert_eq!(d.rounds, d.shots);
         assert_eq!(d.checked_hz, 1000.0);
-        assert!(!list_sessions(&base)[0].stale(&cfg, d.checked_hz));
+        assert_eq!(d.checked_steady, 99.0);
+        assert!(!list_sessions(&base)[0].stale(&cfg, d.checked_hz, d.checked_steady));
+        // a 125 Hz background session is signal_throttled, so mouse check Hz and steadiness changes mark it stale
+        let mut p125 = crate::synth::Profile::good();
+        p125.poll_hz = 125.0;
+        let evs125 = crate::synth::session(&p125, &Settings::new(800.0, 6.0, 100.0), 60.0, 4);
+        let h125: std::collections::BTreeMap<String, String> = [("sens", "6"), ("dpi", "800"), ("background", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let path125 = new_recording_path(&sessions_dir(&base), "2026-12-22_18-00");
+        let mut w125 = rec::Writer::create(&path125, &h125).unwrap();
+        for e in &evs125 {
+            w125.push(e).unwrap();
+        }
+        w125.finish().unwrap();
+        let e125 = list_sessions(&base).into_iter().find(|e| e.rec == path125).unwrap();
+        let d125 = analyse_session(&base, &e125).unwrap();
+        assert!(d125.signal_throttled);
+        let e125 = list_sessions(&base).into_iter().find(|e| e.rec == path125).unwrap();
+        assert!(!e125.stale(&cfg, 1000.0, 99.0));
+        assert!(e125.stale(&cfg, 250.0, 99.0));
+        assert!(e125.stale(&cfg, 1000.0, 72.0));
         // settings changed on disk count, even when the caller holds an older copy
         let mut m = load_meta(&p);
         m.sens = Some(3.0);
         save_meta(&p, &m);
         assert_eq!(analyse_session(&base, &old).unwrap().sens, 3.0);
+        // invalid numeric values in aimlens.ini are ignored
+        let bad = Config::parse("dpi=0\nsens=-5\nads=NaN\nfov=inf\ngame.cod.sens=-2\ngame.cod.ads=0\ngame.cod.fov=-10\n");
+        assert_eq!(bad.dpi, 800.0);
+        assert_eq!(bad.game("cod").unwrap().sens, 6.0);
+        assert_eq!(bad.game("cod").unwrap().ads, 1.0);
+        assert_eq!(bad.game("cod").unwrap().fov, 100.0);
+        // atomic status write leaves no temp file behind
+        write_status(&base, &Status { state: "waiting".into(), ..Default::default() });
+        assert_eq!(read_status(&base).unwrap().state, "waiting");
+        assert!(!base.join("status.json.tmp").exists());
     }
 
     #[test]
