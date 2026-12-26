@@ -2,6 +2,7 @@
 //! no scripts, no internet. Opens in any browser.
 
 use crate::analysis::{Level, Settings, Summary, HEAD_30M_DEG};
+use crate::games::sens_text;
 use crate::calibrate::{format_sens, CalibrationRun, Confidence, StageWinner};
 
 pub struct AimTestRow {
@@ -178,8 +179,8 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
     h += &format!("<h1>{}</h1>", esc(title));
     let mins = sm.duration_s / 60.0;
     h += &format!(
-        "<p class=\"sub\">{} · {} · {:.0} min recorded, {:.0} min of aiming · DPI {:.0}, sensitivity {:.2} (about {:.1} cm for a full 360° turn){}</p>",
-        esc(game), esc(started), mins, sm.aim_time_s / 60.0, set.dpi, set.sens, set.cm_per_360(),
+        "<p class=\"sub\">{} · {} · {:.0} min recorded, {:.0} min of aiming · DPI {:.0}, sensitivity {} (about {:.1} cm for a full 360° turn){}</p>",
+        esc(game), esc(started), mins, sm.aim_time_s / 60.0, set.dpi, sens_text(set.sens), set.cm_per_360(),
         if device.is_empty() { String::new() } else { format!(" · mouse: {}", esc(device)) }
     );
     if demo {
@@ -239,7 +240,7 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
     let dpc = set.deg_per_count();
     let shake_y: Vec<f64> = mults.iter().map(|m| sm.shake_deg * m / HEAD_30M_DEG * 100.0).collect();
     let travel_y: Vec<f64> = mults.iter().map(|m| 180.0 / (dpc * m * set.dpi.max(1.0)) * 2.54).collect();
-    let sens_of = |m: f64| format!("{:.2}", set.sens * m);
+    let sens_of = |m: f64| sens_text(set.sens * m);
     h += "<h2>What changing sensitivity would do</h2><div class=\"card\">";
     h += "<p class=\"explain\">Your hand always shakes a tiny bit, and your arm only has so much room. Lower sensitivity makes the shake smaller on screen but asks for more arm movement for a big turn. Higher sensitivity does the opposite. The dark dot is where you are now.</p><div class=\"two\"><div>";
     h += "<b>Hand shake on screen</b><br><span class=\"note\">as % of a head at 30 m (lower is steadier)</span>";
@@ -361,7 +362,7 @@ pub fn history_row(sm: &Summary, set: &Settings, date: &str) -> Vec<String> {
     vec![
         date.to_string(),
         format!("{:.0}", sm.duration_s / 60.0),
-        format!("{:.2}", set.sens),
+        sens_text(set.sens),
         format!("{:.0}%", sm.over_pct),
         format!("{:.0}%", sm.under_pct),
         format!("{:.2} mm", sm.shake_mm),
@@ -374,7 +375,7 @@ pub fn aimtest_html(rows: &[AimTestRow], set: &Settings, game: &str, started: &s
     let mut h = String::new();
     h += &format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Aim test</title><style>{CSS}</style></head><body><main>");
     h += "<h1>Aim test results</h1>";
-    h += &format!("<p class=\"sub\">{} · {} · your sensitivity {:.2} at {:.0} DPI · three rounds, the sensitivity changed each round without telling you which</p>", esc(started), esc(game), set.sens, set.dpi);
+    h += &format!("<p class=\"sub\">{} · {} · your sensitivity {} at {:.0} DPI · three rounds, the sensitivity changed each round without telling you which</p>", esc(started), esc(game), sens_text(set.sens), set.dpi);
     if rows.is_empty() {
         h += "<div class=\"card\"><p>No rounds were completed.</p></div></main></body></html>";
         return h;
@@ -384,12 +385,12 @@ pub fn aimtest_html(rows: &[AimTestRow], set: &Settings, game: &str, started: &s
     let verdict = if (b.mult - 1.0).abs() < 0.01 {
         "Your current sensitivity scored best. Nothing to change based on this test.".to_string()
     } else if b.mult < 1.0 {
-        format!("The lower sensitivity ({:.2}) scored best. Try it in game for a few sessions.", set.sens * b.mult)
+        format!("The lower sensitivity ({}) scored best. Try it in game for a few sessions.", sens_text(set.sens * b.mult))
     } else {
-        format!("The higher sensitivity ({:.2}) scored best. Try it in game for a few sessions.", set.sens * b.mult)
+        format!("The higher sensitivity ({}) scored best. Try it in game for a few sessions.", sens_text(set.sens * b.mult))
     };
     h += &format!("<div class=\"card\"><div class=\"find\"><span class=\"badge b-info\">i Result</span><div><h3>{}</h3><p>Score = hits per second, counting a miss as a lost shot. One test can be noisy: repeat it on two or three different days before you change anything.</p></div></div></div>", esc(&verdict));
-    let labels: Vec<String> = rows.iter().map(|r| format!("{:.2}|({}x)", set.sens * r.mult, fmt2(r.mult))).collect();
+    let labels: Vec<String> = rows.iter().map(|r| format!("{}|({}x)", sens_text(set.sens * r.mult), fmt2(r.mult))).collect();
     let lref: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
     let acc: Vec<f64> = rows.iter().map(|r| r.hits as f64 * 100.0 / (r.hits + r.misses).max(1) as f64).collect();
     let tm: Vec<f64> = rows.iter().map(|r| r.avg_ms).collect();
@@ -402,7 +403,7 @@ pub fn aimtest_html(rows: &[AimTestRow], set: &Settings, game: &str, started: &s
     h += "</div></div>";
     h += "<div class=\"card\"><table><tr><th>Sensitivity</th><th>Hits</th><th>Misses</th><th>Accuracy</th><th>Time per target</th><th>Flicks past target</th></tr>";
     for (i, r) in rows.iter().enumerate() {
-        h += &format!("<tr><td>{}{:.2} ({}x)</td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0} ms</td><td>{:.0}%</td></tr>", if i == best { "★ " } else { "" }, set.sens * r.mult, fmt2(r.mult), r.hits, r.misses, acc[i], r.avg_ms, r.over_pct);
+        h += &format!("<tr><td>{}{} ({}x)</td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0} ms</td><td>{:.0}%</td></tr>", if i == best { "★ " } else { "" }, sens_text(set.sens * r.mult), fmt2(r.mult), r.hits, r.misses, acc[i], r.avg_ms, r.over_pct);
     }
     h += "</table></div>";
     if history.len() > 1 {
@@ -480,7 +481,7 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
         run.recommended_cm360, run.start_cm360
     );
     h += &format!(
-        "<div class=\"tile\"><div class=\"k\">Confidence</div><div class=\"v\">{}</div><div class=\"n\">based on accuracy and convergence</div></div>",
+        "<div class=\"tile\"><div class=\"k\">Confidence</div><div class=\"v\">{}</div><div class=\"n\">High needs 3 runs that agree</div></div>",
         run.confidence.label()
     );
     h += "</div>";
@@ -588,7 +589,7 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
     h += "</table></div>";
 
     h += &format!(
-        "<div class=\"card\"><p class=\"note\">The calibration turns the view the same way {} does for your sensitivity and field of view, then narrows in on the setting where you combine accuracy, speed and flick control best. Try the recommended sensitivity for a few sessions in game to let muscle memory settle.</p></div>",
+        "<div class=\"card\"><p class=\"note\">The calibration turns the view the same way {} does for your sensitivity and field of view, then narrows in on the setting where you combine accuracy, speed and flick control best. Set the recommended sensitivity in the game as well as in Aim Lens, and try it for a few sessions to let muscle memory settle.</p></div>",
         esc(&run.game_name)
     );
     h += "</main></body></html>";

@@ -22,7 +22,7 @@ pub mod cmd {
 }
 
 /// Bump when the analysis changes, so cached results are rebuilt.
-pub const ANALYSIS_VERSION: u32 = 8;
+pub const ANALYSIS_VERSION: u32 = 9;
 
 // ---------------------------------------------------------------- settings
 
@@ -132,7 +132,7 @@ fn parse_pos(v: &str) -> Option<f64> {
     v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0)
 }
 
-fn write_atomic(path: &Path, content: &str) {
+pub(crate) fn write_atomic(path: &Path, content: &str) {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
@@ -726,6 +726,9 @@ pub fn analyse_session(base: &Path, entry: &SessionEntry) -> Result<SessionData,
     let setup = session_settings(base, &r, &before);
     let sm = analysis::analyze(&r.events, &setup.set);
     let data = session_data(&sm, &setup, &r.get("started"), &r.get("device"));
+    if !entry.rec.exists() {
+        return Err("The recording was deleted while it was being analysed.".into());
+    }
     let mut meta = load_meta(&entry.rec);
     if meta.overrides() != before.overrides() {
         // edited while this ran: these results are already out of date
@@ -754,7 +757,7 @@ pub fn history_rows(base: &Path) -> Vec<Vec<String>> {
             vec![
                 d.started.clone(),
                 format!("{:.0}", d.minutes),
-                format!("{:.2}", d.sens),
+                games::sens_text(d.sens),
                 format!("{:.0}%", d.over_pct),
                 format!("{:.0}%", d.under_pct),
                 format!("{:.2} mm", d.shake_mm),

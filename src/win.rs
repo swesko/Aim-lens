@@ -155,10 +155,7 @@ fn device_label(h: HANDLE) -> String {
     }
 }
 
-fn fmt(v: f64) -> String {
-    let s = format!("{:.3}", v);
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
-}
+use crate::games::sens_text as fmt;
 
 // ---------------------------------------------------------------- state
 
@@ -176,6 +173,8 @@ struct Session {
     moves_since_tick: u64,
     rate: u64,
     started_tick: u64,
+    /// the file couldn't be written (disk full, drive gone)
+    write_failed: bool,
 }
 
 struct App {
@@ -206,6 +205,8 @@ struct App {
     front_tick: u64,
     /// a finished recording being analysed on the side thread
     analysing: String,
+    /// recordings the side threads haven't finished yet
+    analysing_n: usize,
     /// windows seen in front lately (for setting up a game in the window)
     recent: Vec<store::RecentWindow>,
     front: (String, String),
@@ -279,7 +280,7 @@ fn start_session(auto: bool) {
         Ok(w) => w,
         Err(e) => {
             log(&format!("could not create {}: {}", path.display(), e));
-            message(a.hwnd, &format!("Could not create {}: {}. Put Aim Lens in a folder you can write to, such as Documents\\AimLens.", path.display(), e));
+            start_failed(auto, &format!("Could not create {}: {}. Put Aim Lens in a folder you can write to, such as Documents\\AimLens.", path.display(), e));
             return;
         }
     };
@@ -289,7 +290,7 @@ fn start_session(auto: bool) {
         log("Windows refused to register for mouse input");
         drop(writer);
         let _ = std::fs::remove_file(&path);
-        message(a.hwnd, "Windows did not allow listening to the mouse. Try starting Aim Lens again.");
+        start_failed(auto, "Windows did not allow listening to the mouse. Try starting Aim Lens again.");
         return;
     }
     a.paused = false;
@@ -299,8 +300,22 @@ fn start_session(auto: bool) {
         if auto { "game came to the front" } else { "started by hand" },
         fmt(a.cfg.dpi), fmt(game.sens), fmt(game.ads), fmt(game.rpm)
     ));
-    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, rounds: 0, down_us: None, moves_since_tick: 0, rate: 0, started_tick: a.tick });
+    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, rounds: 0, down_us: None, moves_since_tick: 0, rate: 0, started_tick: a.tick, write_failed: false });
     write_status(true);
+}
+
+/// Says why a recording couldn't start. Auto-record says it with a balloon,
+/// because a message box would take the focus from the game, and tries again
+/// only after the game was left.
+fn start_failed(auto: bool, text: &str) {
+    let a = app();
+    a.paused = true;
+    a.front_tick = a.tick;
+    if auto {
+        balloon("Aim Lens can't record", text);
+    } else {
+        message(a.hwnd, text);
+    }
 }
 
 /// Stopped with the button or the menu. The game may still be in front, so
@@ -337,6 +352,7 @@ fn stop_session() {
     let entry = store::SessionEntry { stem: stem.clone(), meta: store::load_meta(&path), size: 0, rec: path };
     // analyse on a side thread, so the tray stays responsive on long sessions
     a.analysing = stem;
+    a.analysing_n += 1;
     write_status(true);
     let base = a.base.clone();
     let hwnd = a.hwnd as isize;
@@ -506,6 +522,11 @@ fn on_timer() {
             }
         }
     }
+    if a.session.as_ref().is_some_and(|s| s.write_failed) {
+        log("recording stopped: the file could not be written");
+        stop_by_hand();
+        balloon("Recording stopped", "Aim Lens couldn't write the recording. Is the disk full?");
+    }
     if let Some(sess) = a.session.as_mut() {
         if a.tick.is_multiple_of(4) {
             sess.rate = sess.moves_since_tick;
@@ -557,7 +578,9 @@ fn on_raw(lparam: LPARAM) {
     if dx != 0 || dy != 0 {
         sess.moves_since_tick += 1;
     }
-    let _ = sess.writer.push(&Ev { t_us, dx, dy, flags, dev: idx as u8 });
+    if sess.writer.push(&Ev { t_us, dx, dy, flags, dev: idx as u8 }).is_err() {
+        sess.write_failed = true;
+    }
 }
 
 // ---------------------------------------------------------------- tray
@@ -630,11 +653,19 @@ fn menu(hwnd: HWND) {
 }
 
 fn quit() {
+    close_tools();
     stop_session();
     log("Aim Lens closed");
     let a = app();
     store::write_status(&a.base, &Status { state: "off".into(), updated_unix: store::unix_now(), ..Default::default() });
     unsafe { DestroyWindow(a.hwnd) };
+}
+
+/// Aim Lens is closing: a finished aim test or calibration still gets saved.
+fn close_tools() {
+    close_test(false);
+    close_calibrate(false);
+    close_check();
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -651,6 +682,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ENDSESSION => {
             if wp != 0 {
                 end_session_quick();
+                close_tools();
                 store::write_status(&app().base, &Status { state: "off".into(), updated_unix: store::unix_now(), ..Default::default() });
             }
             return 0;
@@ -678,7 +710,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => {}
         },
         WM_ANALYSED => {
-            app().analysing.clear();
+            let a = app();
+            a.analysing_n = a.analysing_n.saturating_sub(1);
+            if a.analysing_n == 0 {
+                a.analysing.clear();
+            }
             if wp == 1 {
                 balloon("Aim Lens: your session is ready", "Click here, or the tray icon, to see it.");
             }
@@ -731,7 +767,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         let a = Box::new(App {
             hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
             qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, calibrate: None, check: None,
-            game_in_front: None, analysing: String::new(), open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
+            game_in_front: None, analysing: String::new(), analysing_n: 0, open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
         });
         APP = Box::into_raw(a);
         let cls = wide("AimLensMain");
@@ -815,6 +851,8 @@ struct AimTest {
     results: Vec<report::AimTestRow>,
     best: usize,
     flash: i64,
+    /// when another window took the focus, so that time isn't counted
+    away_qpc: Option<i64>,
 }
 
 fn register_test_class(hinst: HINSTANCE) {
@@ -856,7 +894,7 @@ fn start_test() {
     let t = Box::new(AimTest {
         hwnd: null_mut(), w, h, ppd: w as f64 / game.fov.clamp(40.0, 150.0), set: game.settings(cfg.dpi), game: game.name.clone(), state: TState::Intro, rounds, cur: 0,
         yaw: 0.0, pitch: 0.0, target: (0.0, 0.0), spawn_qpc: 0, start_qpc: qpc(), n_target: 0, rng, last_paint: 0,
-        font: make_font(13.0, false, a.scale), font_big: make_font(24.0, true, a.scale), results: Vec::new(), best: 0, flash: 0,
+        font: make_font(13.0, false, a.scale), font_big: make_font(24.0, true, a.scale), results: Vec::new(), best: 0, flash: 0, away_qpc: None,
     });
     a.test = Some(t);
     let cls = wide("AimLensTest");
@@ -966,7 +1004,7 @@ fn finish_test_results(t: &mut AimTest) {
     t.best = best;
 }
 
-fn close_test() {
+fn close_test(show: bool) {
     let a = app();
     let Some(t) = a.test.take() else { return };
     unsafe {
@@ -980,7 +1018,7 @@ fn close_test() {
     }
     if t.state == TState::Results && !t.results.is_empty() {
         let hp = a.base.join("aimtest_history.csv");
-        let mut row = vec![now_label(false), format!("{:.2}", t.set.sens * t.results[t.best].mult)];
+        let mut row = vec![now_label(false), fmt(t.set.sens * t.results[t.best].mult)];
         for r in &t.results {
             row.push(format!("{:.2}", report::score(r)));
         }
@@ -995,8 +1033,10 @@ fn close_test() {
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join(format!("aimtest-{}.html", now_label(true)));
         let _ = std::fs::write(&out, html);
-        log(&format!("aim test finished: best sensitivity {:.2}", t.set.sens * t.results[t.best].mult));
-        open_studio();
+        log(&format!("aim test finished: best sensitivity {}", fmt(t.set.sens * t.results[t.best].mult)));
+        if show {
+            open_studio();
+        }
     } else {
         log("aim test stopped before the end");
     }
@@ -1093,14 +1133,14 @@ fn paint_test(t: &mut AimTest) {
         match t.state {
             TState::Intro => panel(
                 "Aim test",
-                &format!("Three rounds of {} targets. Each round uses a slightly different sensitivity around your {:.2}, and you won't be told which. Turn with the mouse and click each orange target as fast as you can without missing.\n\nPlay it when you are not in a game. Space to start, Esc to stop.", TARGETS_PER_ROUND, t.set.sens),
+                &format!("Three rounds of {} targets. Each round uses a slightly different sensitivity around your {}, and you won't be told which. Turn with the mouse and click each orange target as fast as you can without missing.\n\nPlay it when you are not in a game. Space to start, Esc to stop.", TARGETS_PER_ROUND, fmt(t.set.sens)),
             ),
             TState::Between => panel(&format!("Round {} done", t.cur + 1), "Take a breath. Press Space for the next round."),
             TState::Results => {
                 let mut body = String::new();
                 for (i, r) in t.results.iter().enumerate() {
                     let acc = r.hits as f64 * 100.0 / (r.hits + r.misses).max(1) as f64;
-                    body += &format!("{}Sensitivity {:.2}:  {:.0}% accuracy,  {:.0} ms per target,  score {:.2}\n", if i == t.best { "Best:  " } else { "" }, t.set.sens * r.mult, acc, r.avg_ms, report::score(r));
+                    body += &format!("{}Sensitivity {}:  {:.0}% accuracy,  {:.0} ms per target,  score {:.2}\n", if i == t.best { "Best:  " } else { "" }, fmt(t.set.sens * r.mult), acc, r.avg_ms, report::score(r));
                 }
                 body += "\nPress Esc to close. The results are saved in Aim Lens, under Aim tests.";
                 panel("Results", &body);
@@ -1136,7 +1176,7 @@ unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_KEYDOWN => {
             let key = wp as u16;
             if key == VK_ESCAPE {
-                close_test();
+                close_test(true);
                 return 0;
             }
             if key == VK_SPACE {
@@ -1160,23 +1200,33 @@ unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return 0;
             }
         }
+        WM_CLOSE => {
+            // Alt+F4: without this the window goes but the test counts as running
+            close_test(true);
+            return 0;
+        }
         WM_ACTIVATE => {
             // keep the pointer locked while the test window is active
             if (wp & 0xFFFF) != 0 {
-                if let Some(t) = app().test.as_ref() {
+                if let Some(t) = app().test.as_mut() {
+                    if let Some(at) = t.away_qpc.take() {
+                        t.spawn_qpc += qpc() - at;
+                    }
                     let rc = RECT { left: 0, top: 0, right: t.w, bottom: t.h };
                     ClipCursor(&rc);
                 }
             } else {
                 // another window took the focus: let the pointer go
                 ClipCursor(null());
+                if let Some(t) = app().test.as_mut() {
+                    t.away_qpc = Some(qpc());
+                }
             }
         }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
-
 
 // ---------------------------------------------------------------- mouse check
 // While a game is in front, Windows bundles the mouse messages that background
@@ -1409,6 +1459,8 @@ struct CalibrationWindow {
     finished: Option<CalibrationRun>,
     hit_flash: i64,
     miss_flash: i64,
+    /// when another window took the focus, so that time isn't counted
+    away_qpc: Option<i64>,
 }
 
 fn register_calibrate_class(hinst: HINSTANCE) {
@@ -1471,6 +1523,7 @@ fn start_calibrate() {
         finished: None,
         hit_flash: 0,
         miss_flash: 0,
+        away_qpc: None,
     });
     a.calibrate = Some(cal);
     let cls = wide("AimLensCalibrate");
@@ -1574,7 +1627,11 @@ fn cal_raw(lparam: LPARAM) {
                             c.state = CalState::Between;
                         }
                         RoundAdvance::Finished(run) => {
-                            c.finished = Some(run);
+                            // how sure it is depends on the earlier runs too
+                            let mut runs = calibrate::load_history(&app().base);
+                            runs.push(run);
+                            calibrate::cap_confidence(&mut runs);
+                            c.finished = runs.pop();
                             c.state = CalState::Results;
                         }
                     }
@@ -1595,7 +1652,7 @@ fn cal_raw(lparam: LPARAM) {
     }
 }
 
-fn close_calibrate() {
+fn close_calibrate(show: bool) {
     let a = app();
     let Some(c) = a.calibrate.take() else { return };
     unsafe {
@@ -1620,7 +1677,9 @@ fn close_calibrate() {
             calibrate::format_sens(run.recommended_sens),
             run.recommended_cm360
         ));
-        open_studio();
+        if show {
+            open_studio();
+        }
     } else {
         log("sensitivity calibration stopped before the end");
     }
@@ -1634,6 +1693,7 @@ fn paint_calibrate(c: &mut CalibrationWindow) {
         let mdc = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, c.w, c.h);
         let old_bmp = SelectObject(mdc, bmp);
+        let old_font = SelectObject(mdc, c.font);
         let bg = CreateSolidBrush(0x001A1715);
         let full = RECT { left: 0, top: 0, right: c.w, bottom: c.h };
         FillRect(mdc, &full, bg);
@@ -1772,7 +1832,7 @@ fn paint_calibrate(c: &mut CalibrationWindow) {
                             calibrate::format_sens(s.next_center_sens)
                         );
                     }
-                    body += "\nPress Esc to close and open Aim Lens to see the convergence chart or apply this sensitivity in one click.";
+                    body += "\nPress Esc to close and open Aim Lens to see the convergence chart or use this sensitivity. Set it in the game too.";
                     panel(
                         &format!("Recommended: {}  ({:.1} cm/360°)", calibrate::format_sens(run.recommended_sens), run.recommended_cm360),
                         &body,
@@ -1782,6 +1842,7 @@ fn paint_calibrate(c: &mut CalibrationWindow) {
             CalState::Playing => {}
         }
         BitBlt(hdc, 0, 0, c.w, c.h, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old_font);
         SelectObject(mdc, old_bmp);
         DeleteObject(bmp);
         DeleteDC(mdc);
@@ -1809,7 +1870,7 @@ unsafe extern "system" fn calibrate_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         WM_KEYDOWN => {
             let key = wp as u16;
             if key == VK_ESCAPE {
-                close_calibrate();
+                close_calibrate(true);
                 return 0;
             }
             if key == VK_SPACE {
@@ -1822,15 +1883,26 @@ unsafe extern "system" fn calibrate_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 return 0;
             }
         }
+        WM_CLOSE => {
+            // Alt+F4: without this the window goes but the calibration counts as running
+            close_calibrate(true);
+            return 0;
+        }
         WM_ACTIVATE => {
             if (wp & 0xFFFF) != 0 {
-                if let Some(c) = app().calibrate.as_ref() {
+                if let Some(c) = app().calibrate.as_mut() {
+                    if let Some(at) = c.away_qpc.take() {
+                        c.spawn_qpc += qpc() - at;
+                    }
                     let rc = RECT { left: 0, top: 0, right: c.w, bottom: c.h };
                     ClipCursor(&rc);
                 }
             } else {
                 // another window took the focus: let the pointer go
                 ClipCursor(null());
+                if let Some(c) = app().calibrate.as_mut() {
+                    c.away_qpc = Some(qpc());
+                }
             }
         }
         _ => {}

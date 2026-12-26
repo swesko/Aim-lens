@@ -1,6 +1,7 @@
 //! Turns a recording into plain findings. Platform independent, so it is
 //! tested on any machine with simulated mouse data.
 
+use crate::games::sens_text;
 use crate::rec::{self, Ev};
 
 /// Degrees the camera turns per mouse count at sensitivity 1.0 in recent
@@ -913,15 +914,15 @@ pub fn verdicts(sm: &Summary, set: &Settings) -> Vec<Finding> {
     // flicks
     let what = if sm.flick_basis_shots { "aimed flicks (followed by a shot or by aiming down sights)" } else { "flicks" };
     if enough_flicks {
-        let lower = |pct: f64| format!("{:.2}", set.sens * (1.0 - pct / 100.0));
-        let higher = |pct: f64| format!("{:.2}", set.sens * (1.0 + pct / 100.0));
+        let lower = |pct: f64| sens_text(set.sens * (1.0 - pct / 100.0));
+        let higher = |pct: f64| sens_text(set.sens * (1.0 + pct / 100.0));
         if sm.over_pct >= 35.0 && sm.over_pct > sm.under_pct {
             v.push(Finding {
                 level: Level::Problem,
                 title: "You often flick past the target".into(),
                 text: format!(
-                    "In {}% of your {} the first stop went past the target and you had to come back (typical miss: {:.0}% past). That is the classic sign of a sensitivity a bit too high. Try {} instead of {:.2} (10% lower) for a few sessions and compare.",
-                    f0(sm.over_pct), what, sm.median_landing_pct.max(CLEAN_BAND), lower(10.0), set.sens
+                    "In {}% of your {} the first stop went past the target and you had to come back (typical miss: {:.0}% past). That is the classic sign of a sensitivity a bit too high. Try {} instead of {} (10% lower) for a few sessions and compare.",
+                    f0(sm.over_pct), what, sm.median_landing_pct.max(CLEAN_BAND), lower(10.0), sens_text(set.sens)
                 ),
             });
         } else if sm.under_pct >= 60.0 && sm.median_landing_pct < -15.0 {
@@ -929,8 +930,8 @@ pub fn verdicts(sm: &Summary, set: &Settings) -> Vec<Finding> {
                 level: Level::Problem,
                 title: "You often stop short of the target".into(),
                 text: format!(
-                    "In {}% of your {} the first stop fell short and you needed a second push (typical: {:.0}% short). That usually means the sensitivity is a bit low, or the arm runs out of room. Try {} instead of {:.2} (10% higher) and compare.",
-                    f0(sm.under_pct), what, -sm.median_landing_pct, higher(10.0), set.sens
+                    "In {}% of your {} the first stop fell short and you needed a second push (typical: {:.0}% short). That usually means the sensitivity is a bit low, or the arm runs out of room. Try {} instead of {} (10% higher) and compare.",
+                    f0(sm.under_pct), what, -sm.median_landing_pct, higher(10.0), sens_text(set.sens)
                 ),
             });
         } else if sm.over_pct >= 22.0 && sm.over_pct > sm.under_pct {

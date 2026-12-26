@@ -5,7 +5,7 @@ use super::widgets::*;
 use super::{now, open_path, set_start_with_windows, Edit, Studio, Tab};
 use aimlens::analysis::{COD_YAW, HEAD_30M_DEG};
 use aimlens::calibrate::{self, format_sens, CalibrationRun, Confidence, StageWinner, STAGES, TARGETS_PER_ROUND as CAL_TARGETS_PER_ROUND};
-use aimlens::games;
+use aimlens::games::{self, sens_text};
 use aimlens::report;
 use aimlens::store::{self, cm_per_360, SessionData, SessionEntry};
 use egui::{vec2, Align, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
@@ -259,7 +259,9 @@ fn delete_dialog(st: &mut Studio, ui: &mut Ui) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new(RichText::new("Delete").color(INK)).fill(hex(0x7a2326))).clicked() {
-                if let Some(e) = st.entry(&stem).cloned() {
+                if st.recording_now().as_ref() == Some(&stem) {
+                    st.toast("This session is still being recorded. Stop the recording first.");
+                } else if let Some(e) = st.entry(&stem).cloned() {
                     store::delete_session(&st.base, &e);
                     store::log(&st.base, "window", &format!("deleted session {}", e.stem));
                 }
@@ -283,7 +285,7 @@ fn session_title(e: &SessionEntry) -> String {
 }
 
 fn settings_line(d: &SessionData) -> String {
-    format!("{} · DPI {:.0} · sens {:.2} · ADS {:.2} · {:.1} cm per 360°", game_of(d), d.dpi, d.sens, d.ads, d.cm360)
+    format!("{} · DPI {:.0} · sens {} · ADS {:.2} · {:.1} cm per 360°", game_of(d), d.dpi, sens_text(d.sens), d.ads, d.cm360)
 }
 
 // ---------------------------------------------------------------- overview
@@ -305,7 +307,8 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
             if ui.button("Full report").on_hover_text("Opens the printable report in your browser").clicked() {
                 open_path(&store::report_path(&st.base, &cur));
             }
-            if ui.button("Session settings").clicked() {
+            let writing = st.recording_now().as_ref() == Some(&cur.stem);
+            if ui.add_enabled(!writing, egui::Button::new("Session settings")).clicked() {
                 start_edit(st, &cur);
                 st.tab = Tab::Sessions;
             }
@@ -429,12 +432,12 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         ui.columns(2, |c| {
             c[0].label(small("Crosshair wobble, % of a head at 30 m"));
             lines(&mut c[0], "trade1", vec![Series::new("wobble", S1, shake_pts).fill()], LineOpts {
-                height: 170.0, x_fmt: Box::new(|x| format!("{x:.2}")), y_unit: "%", vlines: vec![(sens0, MUTED), (sens0 * m, S2)], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: false,
+                height: 170.0, x_fmt: Box::new(sens_text), y_unit: "%", vlines: vec![(sens0, MUTED), (sens0 * m, S2)], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: false,
             });
             let travel: Vec<[f64; 2]> = xs.iter().map(|&x| [x, cm_per_360(d.dpi, x, yaw) / 2.0]).collect();
             c[1].label(small("Mouse travel for 180°, cm"));
             lines(&mut c[1], "trade2", vec![Series::new("cm for 180°", S3, travel).fill()], LineOpts {
-                height: 170.0, x_fmt: Box::new(|x| format!("{x:.2}")), y_unit: " cm", vlines: vec![(sens0, MUTED), (sens0 * m, S2)], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: false,
+                height: 170.0, x_fmt: Box::new(sens_text), y_unit: " cm", vlines: vec![(sens0, MUTED), (sens0 * m, S2)], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: false,
             });
         });
         if d.ads_shake_mm > 0.0 {
@@ -714,12 +717,12 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                     Some(d) => {
                         ui.label(RichText::new(game_of(d)).color(INK2));
                         ui.label(format!("{:.0}", d.minutes));
-                        ui.label(format!("{:.2}", d.sens));
+                        ui.label(sens_text(d.sens));
                         ui.label(format!("{:.2}", d.ads));
                         ui.label(RichText::new(format!("{:.0}%", d.over_pct)).color(if d.over_pct >= 35.0 { CRIT } else if d.over_pct >= 22.0 { WARN } else { INK }));
                         ui.label(format!("{:.0}%", d.under_pct));
                         ui.label(format!("{:.0}%", d.clean_pct));
-                        ui.label(RichText::new(format!("{:.2} mm", d.shake_mm)).color(if d.shake_head_pct > 60.0 { CRIT } else if d.shake_head_pct > 35.0 { WARN } else { INK }));
+                        ui.label(RichText::new(if d.shake_mm > 0.0 { format!("{:.2} mm", d.shake_mm) } else { "—".into() }).color(if d.shake_head_pct > 60.0 { CRIT } else if d.shake_head_pct > 35.0 { WARN } else { INK }));
                         ui.label(format!("{:.0}%", d.moving_shot_pct));
                         ui.label(d.rounds.max(d.shots).to_string()).on_hover_text(format!("{} trigger pulls; about {} rounds at {:.0} rounds a minute", d.shots, d.rounds.max(d.shots), d.rpm));
                         ui.label(e.meta.accuracy.map(|a| format!("{a:.1}%")).unwrap_or_else(|| "—".into()));
@@ -734,7 +737,8 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                         }
                     }
                 }
-                if ui.small_button("Edit").clicked() {
+                let writing = !recording.is_empty() && recording == e.stem;
+                if ui.add_enabled(!writing, egui::Button::new("Edit").small()).clicked() {
                     start_edit(st, e);
                 }
                 ui.end_row();
@@ -773,19 +777,19 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
             st.kde.insert((key.clone(), 1), density(&d.settles, 0.0, 450.0, 25.0));
         }
     }
-    let mut kde: std::collections::HashMap<(String, u8), Vec<[f64; 2]>> = std::collections::HashMap::new();
-    for (e, (n, _, d)) in picked.iter().zip(named.iter()) {
+    let mut kde: std::collections::HashMap<(usize, u8), Vec<[f64; 2]>> = std::collections::HashMap::new(); // by position: two sessions can have the same name
+    for (i, (e, (_, _, d))) in picked.iter().zip(named.iter()).enumerate() {
         let key = format!("{}#{}", e.stem, d.version);
         for k in 0u8..2 {
             if let Some(v) = st.kde.get(&(key.clone(), k)) {
-                kde.insert((n.clone(), k), v.clone());
+                kde.insert((i, k), v.clone());
             }
         }
     }
 
     ui.horizontal_wrapped(|ui| {
         for (n, c, d) in &named {
-            legend_chip(ui, &format!("{n}  ({}, sens {:.2})", game_of(d), d.sens), *c);
+            legend_chip(ui, &format!("{n}  ({}, sens {})", game_of(d), sens_text(d.sens)), *c);
             ui.add_space(10.0);
         }
     });
@@ -853,13 +857,13 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
 
     ui.columns(2, |c| {
         card(&mut c[0], "Where flicks first stop", "Smoothed share of flicks. Peaks right of 0 = going past the target.", |ui| {
-            let series: Vec<Series> = named.iter().map(|(n, col, d)| Series::new(n.clone(), *col, kde.get(&(n.clone(), 0)).cloned().unwrap_or_else(|| density(&d.landings, -60.0, 60.0, 6.0)))).collect();
+            let series: Vec<Series> = named.iter().enumerate().map(|(i, (n, col, d))| Series::new(n.clone(), *col, kde.get(&(i, 0)).cloned().unwrap_or_else(|| density(&d.landings, -60.0, 60.0, 6.0)))).collect();
             lines(ui, "cmp_land", series, LineOpts {
                 height: 230.0, x_fmt: Box::new(|x| if x.abs() < 0.5 { "on target".into() } else if x < 0.0 { format!("{:.0}% short", -x) } else { format!("{:.0}% past", x) }), y_unit: "", vlines: vec![(0.0, MUTED)], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: true,
             });
         });
         card(&mut c[1], "Time to settle after a flick", "Smoothed share of flicks. Further left = steadier, faster stops.", |ui| {
-            let series: Vec<Series> = named.iter().map(|(n, col, d)| Series::new(n.clone(), *col, kde.get(&(n.clone(), 1)).cloned().unwrap_or_else(|| density(&d.settles, 0.0, 450.0, 25.0)))).collect();
+            let series: Vec<Series> = named.iter().enumerate().map(|(i, (n, col, d))| Series::new(n.clone(), *col, kde.get(&(i, 1)).cloned().unwrap_or_else(|| density(&d.settles, 0.0, 450.0, 25.0)))).collect();
             lines(ui, "cmp_settle", series, LineOpts {
                 height: 230.0, x_fmt: Box::new(|x| format!("{x:.0} ms")), y_unit: "", vlines: vec![], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: true,
             });
@@ -947,7 +951,7 @@ fn trends(st: &mut Studio, ui: &mut Ui) {
             });
         });
         card(&mut c[1], "Hand wobble", "Millimetres of hand movement in slow aim (lower is steadier)", |ui| {
-            lines(ui, "tr_sh", vec![Series::new("wobble", S7, series(&|d| d.shake_mm)).points().fill()], LineOpts {
+            lines(ui, "tr_sh", vec![Series::new("wobble", S7, series(&|d| d.shake_mm).into_iter().filter(|p| p[1] > 0.0).collect()).points().fill()], LineOpts {
                 height: 210.0, x_fmt: Box::new(xf.clone()), y_unit: " mm", vlines: changes.clone(), y_min: Some(0.0), y_max: None, legend: false, x_whole: true, hide_y: false,
             });
         });
@@ -1007,11 +1011,16 @@ fn accuracy_card(ui: &mut Ui, ds: &[(String, SessionData)], accs: &[Option<f64>]
         // which Aim Lens number moves with the game's accuracy?
         let acc: Vec<f64> = with.iter().map(|&(_, v)| v).collect();
         let pick = |f: &dyn Fn(&SessionData) -> f64| -> Vec<f64> { with.iter().map(|&(i, _)| f(&ds[i].1)).collect() };
+        // a wobble of 0 means there was no slow aim to measure
+        let with_wobble = |f: &dyn Fn(&SessionData) -> f64| -> Option<f64> {
+            let (a, b): (Vec<f64>, Vec<f64>) = with.iter().filter(|&&(i, _)| ds[i].1.shake_mm > 0.0).map(|&(i, v)| (v, f(&ds[i].1))).unzip();
+            correlation(&a, &b)
+        };
         let cands: Vec<(&str, Option<f64>)> = vec![
             ("flicks past the target", correlation(&acc, &pick(&|d| d.over_pct))),
             ("flicks stopped short", correlation(&acc, &pick(&|d| d.under_pct))),
-            ("hand wobble", correlation(&acc, &pick(&|d| d.shake_mm))),
-            ("crosshair wobble", correlation(&acc, &pick(&|d| d.shake_head_pct))),
+            ("hand wobble", with_wobble(&|d| d.shake_mm)),
+            ("crosshair wobble", with_wobble(&|d| d.shake_head_pct)),
             ("shots fired while moving", correlation(&acc, &pick(&|d| d.moving_shot_pct))),
             ("rounds fired while flicking", correlation(&acc, &pick(&|d| d.rounds_moving_pct))),
             ("settle time", correlation(&acc, &pick(&|d| d.median_settle_ms))),
@@ -1118,7 +1127,8 @@ fn apply_calibration(st: &mut Studio, run: &CalibrationRun) {
         return;
     };
     let name = st.cfg.games[i].name.clone();
-    st.cfg.games[i].sens = run.recommended_sens;
+    let sens = run.sens_at(st.cfg.dpi);
+    st.cfg.games[i].sens = sens;
     st.cfg.save(&st.base);
     st.cfg_dirty_at = None;
     calibrate::mark_applied(&st.base, &run.id);
@@ -1126,9 +1136,9 @@ fn apply_calibration(st: &mut Studio, run: &CalibrationRun) {
     store::log(
         &st.base,
         "window",
-        &format!("applied calibrated sensitivity {} ({:.1} cm/360°) to {}", format_sens(run.recommended_sens), run.recommended_cm360, name),
+        &format!("applied calibrated sensitivity {} ({:.1} cm/360°) to {}", format_sens(sens), run.recommended_cm360, name),
     );
-    st.toast(&format!("Applied {} to {}. New recordings use this sensitivity.", format_sens(run.recommended_sens), name));
+    st.toast(&format!("Aim Lens now uses {} for {}. Set the same value in the game too.", format_sens(sens), name));
 }
 
 fn open_calibration_report(st: &Studio, run: &CalibrationRun) {
@@ -1147,7 +1157,8 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
         .status
         .as_ref()
         .map(|s| matches!(s.state.as_str(), "recording" | "aimtest" | "calibrate" | "check"))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && st.recorder_alive();
 
     ui.horizontal(|ui| {
         ui.label(h1("Sensitivity calibration"));
@@ -1178,7 +1189,8 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
             ui.label(format!("1. {} stages, 2 short blind rounds of {} targets per stage (lower vs higher in random order).", STAGES, CAL_TARGETS_PER_ROUND));
             ui.label("2. Aim Lens scores each round objectively from hit rate, time per target and overshoot/undershoot control.");
             ui.label("3. After each stage the bracket narrows around the better setting (±35% -> ±24% -> ±16% -> ±10% -> ±5%).");
-            ui.label("4. When finished, review the convergence chart and apply the recommended sensitivity to your game in one click.");
+            ui.label("4. When finished, review the convergence chart and copy the recommended sensitivity to Aim Lens in one click. Set it in the game too.");
+            ui.label("5. Run it on 3 different days: one run can be 10 to 15% off by luck.");
             ui.add_space(10.0);
             if ui.add_enabled(!busy, egui::Button::new(RichText::new("Start calibration").color(INK)).fill(hex(0x165a2d))).clicked() {
                 st.send(CMD_CALIBRATE);
@@ -1201,7 +1213,7 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
         .game(&run.game_id)
         .or_else(|| st.cfg.games.iter().find(|g| g.name.eq_ignore_ascii_case(&run.game_name)))
         .map(|g| g.sens);
-    let already_matches = current_game_sens.map(|s| (s - run.recommended_sens).abs() < 1e-3).unwrap_or(false);
+    let already_matches = current_game_sens.map(|s| (s - run.sens_at(st.cfg.dpi)).abs() < 1e-3).unwrap_or(false);
 
     // Top bar for the selected run: selector + Full report + Apply button.
     let mut apply_run: Option<CalibrationRun> = None;
@@ -1225,8 +1237,8 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
             if already_matches {
                 pill(ui, &format!("Applied to {}", run.game_name), GOOD);
             } else if ui
-                .add(egui::Button::new(RichText::new(format!("Apply {} to {}", format_sens(run.recommended_sens), run.game_name)).color(INK)).fill(hex(0x1f3f66)))
-                .on_hover_text("Updates this game's sensitivity in Aim Lens settings and saves aimlens.ini")
+                .add(egui::Button::new(RichText::new(format!("Apply {} to {}", format_sens(run.sens_at(st.cfg.dpi)), run.game_name)).color(INK)).fill(hex(0x1f3f66)))
+                .on_hover_text("Changes the sensitivity in Aim Lens's settings only. Set the same value in the game yourself.")
                 .clicked()
             {
                 apply_run = Some(run.clone());
@@ -1263,7 +1275,7 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
     ui.columns(4, |cols| {
         kpi(&mut cols[0], "Recommended sensitivity", &format_sens(run.recommended_sens), &delta_note, Some(S1));
         kpi(&mut cols[1], "Turn distance", &format!("{:.1} cm", run.recommended_cm360), &format!("per 360° (was {:.1} cm)", run.start_cm360), None);
-        kpi(&mut cols[2], "Confidence", run.confidence.label(), "accuracy & convergence", Some(conf_col));
+        kpi(&mut cols[2], "Confidence", run.confidence.label(), "High needs 3 runs that agree", Some(conf_col));
         kpi(&mut cols[3], "Final stage accuracy", &format!("{:.0}%", final_acc), &format!("avg {:.0} ms per target", final_ms), None);
     });
     ui.add_space(10.0);

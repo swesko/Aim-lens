@@ -1,4 +1,4 @@
-Aim Lens 2.3.2
+Aim Lens 2.3.3
 ==============
 
 Two files that go in the same folder:
@@ -102,6 +102,8 @@ Aim tests   real hits and misses at your main game's sensitivity, 15% lower and
 Calibrate   5-stage blind sensitivity finder (±35% down to ±5%) that scores
             accuracy, speed and overshoot automatically, shows the convergence
             chart and lets you apply the recommended sensitivity in one click.
+            This changes Aim Lens only: set the same value in the game too.
+            Run it on 3 different days. One run can be 10 to 15% off by luck.
 Mouse       the real report rate of your mouse (Check mouse) and past checks.
 Settings    mouse DPI, the main game, auto-record, "Start Aim Lens with Windows",
             and the games list: for each game a switch, its sensitivity, ADS
