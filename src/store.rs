@@ -49,6 +49,20 @@ pub struct GameProfile {
     pub enabled: bool,
 }
 
+/// 2.3.3 and older saved a linked title with its invisible characters. Takes
+/// them out, and drops such a title if an earlier text already covers it.
+fn tidy_titles(list: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for part in list.split(',').map(str::trim) {
+        let c = games::clean(part);
+        if c != part && (c.is_empty() || games::title_matches(&c, &out.join(","))) {
+            continue;
+        }
+        out.push(c);
+    }
+    out.join(", ")
+}
+
 impl GameProfile {
     pub fn from_builtin(g: &games::BuiltIn) -> GameProfile {
         GameProfile {
@@ -90,7 +104,7 @@ impl GameProfile {
     /// Adds a window title seen on this PC to the texts that recognise the game.
     pub fn learn_title(&mut self, title: &str) {
         // commas separate the texts, so the title can't keep its own
-        let t = title.replace(',', " ").trim().to_string();
+        let t = games::clean(&title.replace(',', " "));
         if t.is_empty() || self.matches_title(&t) {
             return;
         }
@@ -206,7 +220,7 @@ impl Config {
                         "fov" => g.fov = parse_pos(v).unwrap_or(g.fov),
                         "right_ads" => g.right_ads = parse_bool(v),
                         "rpm" => g.rpm = v.parse::<f64>().ok().filter(|r| r.is_finite() && *r >= 0.0).unwrap_or(g.rpm),
-                        "titles" => g.titles = v.to_string(),
+                        "titles" => g.titles = tidy_titles(v),
                         "name" if custom => g.name = v.to_string(),
                         "yaw" if custom => g.yaw = parse_pos(v).unwrap_or(g.yaw),
                         _ => {}
@@ -908,6 +922,16 @@ mod tests {
         assert_eq!(g.titles, "Call of Duty, CoD  Season 1");
         let c = Config::parse(&c.to_text());
         assert_eq!(c.match_window("CoD, Season 1", "X").map(|g| g.id.as_str()), Some("cod"));
+    }
+
+    #[test]
+    fn titles_with_invisible_characters_are_tidied() {
+        let real = "C\u{200b}a\u{200b}l\u{200b}l\u{200b} \u{200b}o\u{200b}f\u{200b} \u{200b}D\u{200b}u\u{200b}t\u{200b}y\u{200b}®\u{200b}\u{200b}";
+        let c = Config::parse(&format!("game.cod.titles=Call of Duty, {real}, My window\ngame.cs2.titles=One, One more\n"));
+        let titles = |id: &str| c.games.iter().find(|g| g.id == id).unwrap().titles.clone();
+        assert_eq!(titles("cod"), "Call of Duty, My window");
+        assert_eq!(titles("cs2"), "One, One more");
+        assert_eq!(Config::default().match_window(real, "COD").map(|g| g.id.as_str()), Some("cod"));
     }
 
     #[test]

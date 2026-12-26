@@ -185,18 +185,28 @@ pub fn never_a_game(title: &str, class: &str) -> bool {
     NOT_GAME_TITLE_ENDS.iter().any(|e| t == *e || [" - ", " — ", " – ", " | "].iter().any(|sep| t.ends_with(&format!("{sep}{e}"))))
 }
 
+/// Characters that take no space on screen. Call of Duty puts one between all
+/// the letters of its window title and class name, and dozens at the end.
+fn invisible(ch: char) -> bool {
+    matches!(ch, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// A window title or class name as you see it, without invisible characters.
+pub fn clean(s: &str) -> String {
+    s.chars().filter(|&c| !invisible(c)).collect::<String>().trim().to_string()
+}
+
 /// Lower case, without ® ™ ©, and with every kind of space (a no-break
 /// space too) as one plain space, so "Call of Duty®" matches "call of duty".
 pub fn normalise(s: &str) -> String {
     let mut out = String::new();
     let mut space = false;
     for ch in s.chars() {
-        // symbols, and characters that take no space on screen
-        if matches!(ch, '®' | '™' | '©' | '\u{ad}' | '\u{200c}'..='\u{200f}' | '\u{2060}' | '\u{feff}') {
+        if matches!(ch, '®' | '™' | '©') || invisible(ch) {
             continue;
         }
         // a comma counts as a space: it separates the texts in a game's list
-        if ch.is_whitespace() || ch == '\u{200b}' || ch == ',' {
+        if ch.is_whitespace() || ch == ',' {
             space = true;
             continue;
         }
@@ -281,6 +291,11 @@ mod tests {
         assert!(never_a_game("Call of Duty notes.txt - Notepad", "Notepad"));
         assert!(never_a_game("Call of Duty notes.txt – Notizen", "Notepad"));
         assert_eq!((sens_text(6.0), sens_text(0.365), sens_text(100.0)), ("6".into(), "0.365".into(), "100".into()));
+        // the real title and class, as seen on a PC in December 2026
+        let real = "C\u{200b}a\u{200b}l\u{200b}l\u{200b} \u{200b}o\u{200b}f\u{200b} \u{200b}D\u{200b}u\u{200b}t\u{200b}y\u{200b}®\u{200b}\u{200b}\u{200b}";
+        assert!(title_matches(real, "Call of Duty"));
+        assert_eq!(clean(real), "Call of Duty®");
+        assert_eq!(clean("\u{200b}C\u{200b}O\u{200b}D\u{200b}\u{200b}"), "COD");
         for exe in ["cod.exe", "COD.exe", "cod24-cod.exe"] {
             assert!(exe_matches(exe, cod.exes), "{exe}");
         }

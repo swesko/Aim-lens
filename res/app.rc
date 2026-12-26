@@ -1,8 +1,8 @@
 1 ICON "aimlens.ico"
 1 24 "app.manifest"
 1 VERSIONINFO
-FILEVERSION 2,3,4,0
-PRODUCTVERSION 2,3,4,0
+FILEVERSION 2,3,5,0
+PRODUCTVERSION 2,3,5,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -10,8 +10,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Aim Lens - mouse aim recorder"
       VALUE "ProductName", "Aim Lens"
-      VALUE "FileVersion", "2.3.4"
-      VALUE "ProductVersion", "2.3.4"
+      VALUE "FileVersion", "2.3.5"
+      VALUE "ProductVersion", "2.3.5"
     END
   END
   BLOCK "VarFileInfo"

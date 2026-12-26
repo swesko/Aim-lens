@@ -442,7 +442,7 @@ fn window_names(h: HWND) -> (String, String) {
     let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), 256) };
     let mut cb = [0u16; 128];
     let m = unsafe { GetClassNameW(h, cb.as_mut_ptr(), 128) };
-    (String::from_utf16_lossy(&buf[..n.max(0) as usize]), String::from_utf16_lossy(&cb[..m.max(0) as usize]))
+    (games::clean(&String::from_utf16_lossy(&buf[..n.max(0) as usize])), games::clean(&String::from_utf16_lossy(&cb[..m.max(0) as usize])))
 }
 
 /// The running programs' file names by process number. This is the list Task
