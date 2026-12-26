@@ -153,10 +153,13 @@ pub fn builtin(id: &str) -> Option<&'static BuiltIn> {
 /// web browsers and apps built on them (Discord, Battle.net, Spotify),
 /// Firefox and File Explorer. A Steam store page or a YouTube video about
 /// Call of Duty must not start a recording.
-const NOT_GAME_CLASSES: &[&str] = &["Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "MozillaWindowClass", "CabinetWClass", "ExploreWClass", "OperaWindowClass"];
+const NOT_GAME_CLASSES: &[&str] = &["Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "MozillaWindowClass", "CabinetWClass", "ExploreWClass", "OperaWindowClass",
+    // text editors, Office and command windows: a note about a game isn't the game
+    "Notepad", "Notepad++", "OpusApp", "XLMAIN", "PPTFrameClass", "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"];
 
 /// Window title endings of browsers and video or chat apps.
-const NOT_GAME_TITLE_ENDS: &[&str] = &["google chrome", "mozilla firefox", "microsoft edge", "brave", "opera", "vivaldi", "youtube", "twitch", "discord", "reddit"];
+const NOT_GAME_TITLE_ENDS: &[&str] = &["google chrome", "mozilla firefox", "microsoft edge", "brave", "opera", "vivaldi", "youtube", "twitch", "discord", "reddit",
+    "notepad", "notepad++", "visual studio code", "word", "excel", "powerpoint", "vlc media player"];
 
 /// Is this foreground window something that is never a game?
 pub fn never_a_game(title: &str, class: &str) -> bool {
@@ -202,10 +205,14 @@ pub fn title_matches(title: &str, list: &str) -> bool {
     list.split(',').map(normalise).any(|s| !s.is_empty() && t.contains(&s))
 }
 
-/// Does a window title start with one of these names?
+/// Does a window title start with one of these names, as a whole word? A title
+/// such as "Black Ops notes.txt - Notepad" names a file and a program, so a
+/// " - " after the name doesn't count.
 pub fn title_starts(title: &str, names: &[&str]) -> bool {
     let t = normalise(title);
-    names.iter().any(|n| t.starts_with(&normalise(n)))
+    names.iter().any(|n| {
+        t.strip_prefix(&normalise(n)).map(|rest| !rest.starts_with(char::is_alphabetic) && !rest.contains(" - ") && !rest.contains(" – ")).unwrap_or(false)
+    })
 }
 
 /// Parts of Windows itself that come to the front between programs: desktop,
@@ -214,6 +221,12 @@ const WINDOWS_SHELL_CLASSES: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", 
 
 pub fn windows_shell(class: &str) -> bool {
     WINDOWS_SHELL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
+}
+
+/// A sensitivity as text, with up to 3 decimals: "6", "3.1", "0.365".
+pub fn sens_text(v: f64) -> String {
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// cm of mouse travel for a full 360° turn.
@@ -241,6 +254,12 @@ mod tests {
         let cod = builtin("cod").unwrap();
         assert!(title_starts("Warzone™", cod.starts));
         assert!(!title_starts("notes about warzone - Notepad", cod.starts));
+        assert!(title_starts("Black Ops 7", cod.starts));
+        assert!(!title_starts("Black Ops notes.txt - Editor", cod.starts));
+        assert!(!title_starts("Warzones of the world", cod.starts));
+        assert!(never_a_game("Call of Duty notes.txt - Notepad", "Notepad"));
+        assert!(never_a_game("Call of Duty notes.txt – Notizen", "Notepad"));
+        assert_eq!((sens_text(6.0), sens_text(0.365), sens_text(100.0)), ("6".into(), "0.365".into(), "100".into()));
         assert!(windows_shell("XamlExplorerHostIslandWindow"));
         assert!(never_a_game("Call of Duty: Black Ops 7 - Steam - Google Chrome", "Chrome_WidgetWin_1"));
         assert!(never_a_game("Call of Duty - YouTube", "SomethingElse"));

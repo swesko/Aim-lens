@@ -12,7 +12,6 @@ pub const INK: Color32 = hex(0xefefef);
 pub const INK2: Color32 = hex(0x9c9c9c);
 pub const MUTED: Color32 = hex(0x6f6f6f);
 pub const GRID: Color32 = hex(0x2a2e38);
-pub const TRACK: Color32 = hex(0x262b36);
 
 pub const S1: Color32 = hex(0x338ced);
 pub const S2: Color32 = hex(0xe76624);
@@ -24,24 +23,7 @@ pub const S7: Color32 = hex(0x9887ef);
 
 pub const GOOD: Color32 = hex(0x0aac23);
 pub const WARN: Color32 = hex(0xfbb315);
-pub const SERIOUS: Color32 = hex(0xf18a59);
 pub const CRIT: Color32 = hex(0xdc3c3d);
-
-/// Green → yellow → red for 0..1.
-pub fn ramp(v: f64) -> Color32 {
-    let v = v.clamp(0.0, 1.0);
-    let lerp = |a: Color32, b: Color32, t: f64| {
-        let l = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).round() as u8;
-        Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
-    };
-    if v < 0.5 {
-        lerp(hex(0x1d3b5c), S1, v * 2.0)
-    } else if v < 0.8 {
-        lerp(S1, WARN, (v - 0.5) / 0.3)
-    } else {
-        lerp(WARN, CRIT, (v - 0.8) / 0.2)
-    }
-}
 
 pub fn apply(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();

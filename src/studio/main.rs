@@ -227,7 +227,10 @@ impl Studio {
             let after = self.status.as_ref().map(|s| s.state.clone());
             // a recording just ended: pick up the new session
             let busy = |s: Option<&str>| matches!(s, Some("recording") | Some("analysing"));
-            if busy(before.as_deref()) && !busy(after.as_deref()) {
+            // (or the next one started straight away)
+            let now_file = self.status.as_ref().map(|s| s.file.clone()).unwrap_or_default();
+            let next_started = busy(after.as_deref()) && !now_file.is_empty() && now_file != was_file;
+            if busy(before.as_deref()) && (!busy(after.as_deref()) || next_started) {
                 self.reload();
                 if !was_file.is_empty() && self.sessions.iter().any(|e| e.stem == was_file) {
                     self.current = Some(was_file);

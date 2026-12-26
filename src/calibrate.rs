@@ -409,7 +409,7 @@ fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, re
         )
     } else if rec_sens < start_sens {
         format!(
-            "Recommended sensitivity: {} ({:.1} cm/360°), {:.0}% lower than your current {}. You were steadier and more accurate with a slower mouse.",
+            "Recommended sensitivity: {} ({:.1} cm/360°), {:.0}% lower than your current {}. The lower settings scored better overall.",
             format_sens(rec_sens),
             rec_cm360,
             pct.abs(),
@@ -417,7 +417,7 @@ fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, re
         )
     } else {
         format!(
-            "Recommended sensitivity: {} ({:.1} cm/360°), {:.0}% higher than your current {}. You acquired targets faster without losing control.",
+            "Recommended sensitivity: {} ({:.1} cm/360°), {:.0}% higher than your current {}. The higher settings scored better overall.",
             format_sens(rec_sens),
             rec_cm360,
             pct.abs(),
@@ -427,6 +427,8 @@ fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, re
 
     if confidence == Confidence::Low {
         verdict.push_str(" Accuracy was low during the run, so repeat this calibration once more before switching.");
+    } else if pct.abs() >= 3.0 {
+        verdict.push_str(" One run can be 10 to 15% off by luck, so run it again on another day before you change your game.");
     }
     (confidence, verdict)
 }
@@ -435,22 +437,43 @@ fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, re
 
 const HISTORY_FILE: &str = "calibration_history.json";
 
-pub fn load_history(base: &Path) -> Vec<CalibrationRun> {
-    let p = base.join(HISTORY_FILE);
-    match std::fs::read_to_string(&p) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-        Err(_) => Vec::new(),
+/// One run is too noisy to be sure: a player with no real preference still gets
+/// a clear-looking result. "High" confidence needs two earlier runs, on other
+/// days, that landed on about the same cm/360 in the same game.
+pub fn cap_confidence(runs: &mut [CalibrationRun]) {
+    let day = |r: &CalibrationRun| r.date.chars().take(10).collect::<String>();
+    for i in 0..runs.len() {
+        let r = &runs[i];
+        let days: std::collections::BTreeSet<String> = runs[..i]
+            .iter()
+            .filter(|e| e.game_id == r.game_id && day(e) != day(r) && (e.recommended_cm360 / r.recommended_cm360 - 1.0).abs() <= 0.10)
+            .map(day)
+            .collect();
+        if days.len() < 2 && runs[i].confidence == Confidence::High {
+            runs[i].confidence = Confidence::Medium;
+        }
     }
+}
+
+/// The saved runs, oldest first. A run that can't be read is left out, without
+/// losing the others.
+pub fn load_history(base: &Path) -> Vec<CalibrationRun> {
+    let Ok(s) = std::fs::read_to_string(base.join(HISTORY_FILE)) else { return Vec::new() };
+    let mut runs: Vec<CalibrationRun> = match serde_json::from_str::<Vec<serde_json::Value>>(&s) {
+        Ok(v) => v.into_iter().filter_map(|r| serde_json::from_value(r).ok()).collect(),
+        Err(_) => {
+            // keep the damaged file: the next save would replace it
+            let _ = std::fs::rename(base.join(HISTORY_FILE), base.join("calibration_history.damaged.json"));
+            Vec::new()
+        }
+    };
+    cap_confidence(&mut runs);
+    runs
 }
 
 pub fn save_history(base: &Path, runs: &[CalibrationRun]) {
     if let Ok(s) = serde_json::to_string_pretty(runs) {
-        let tmp = base.join("calibration_history.json.tmp");
-        let dst = base.join(HISTORY_FILE);
-        if std::fs::write(&tmp, &s).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
-            let _ = std::fs::write(&dst, &s);
-            let _ = std::fs::remove_file(&tmp);
-        }
+        crate::store::write_atomic(&base.join(HISTORY_FILE), &s);
     }
 }
 
@@ -458,6 +481,18 @@ pub fn append_run(base: &Path, run: CalibrationRun) {
     let mut runs = load_history(base);
     runs.push(run);
     save_history(base, &runs);
+}
+
+impl CalibrationRun {
+    /// The recommended sensitivity at this DPI: the same cm for a full turn,
+    /// also when the DPI changed since the calibration.
+    pub fn sens_at(&self, dpi: f64) -> f64 {
+        if dpi > 0.0 && self.dpi > 0.0 && (dpi - self.dpi).abs() > 0.5 {
+            (self.recommended_sens * self.dpi / dpi * 1000.0).round() / 1000.0
+        } else {
+            self.recommended_sens
+        }
+    }
 }
 
 pub fn mark_applied(base: &Path, id: &str) {
@@ -648,6 +683,35 @@ mod tests {
         delete_run(&dir, "2026-12-26_12-00");
         assert!(load_history(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_run_is_never_sure() {
+        let run = |day: u32, target: f64| demo_run(&format!("r{day}{target}"), &format!("2026-12-{day:02} 12:00"), "cod", "Call of Duty", 1600.0, 0.0066, 5.0, target, false);
+        assert_eq!(run(1, 3.5).confidence, Confidence::High);
+        let mut same = [run(1, 3.5), run(1, 3.5), run(1, 3.5), run(2, 3.5), run(3, 3.5)];
+        cap_confidence(&mut same);
+        let c: Vec<Confidence> = same.iter().map(|r| r.confidence).collect();
+        assert_eq!(c, [Confidence::Medium, Confidence::Medium, Confidence::Medium, Confidence::Medium, Confidence::High]);
+        let mut apart = [run(1, 3.0), run(2, 5.0), run(3, 4.0)];
+        cap_confidence(&mut apart);
+        assert!(apart.iter().all(|r| r.confidence == Confidence::Medium));
+        // the same turn distance at another DPI
+        assert!((same[0].sens_at(800.0) - 2.0 * same[0].recommended_sens).abs() < 1e-9);
+        assert_eq!(same[0].sens_at(1600.0), same[0].recommended_sens);
+    }
+
+    #[test]
+    fn a_damaged_run_does_not_lose_the_others() {
+        let dir = std::env::temp_dir().join("aimlens_cal_test_damaged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = serde_json::to_string(&demo_run("a", "2026-12-26 12:00", "cod", "Call of Duty", 1600.0, 0.0066, 5.0, 3.5, false)).unwrap();
+        std::fs::write(dir.join(HISTORY_FILE), format!("[{good},{{\"id\":null}}]")).unwrap();
+        assert_eq!(load_history(&dir).len(), 1);
+        std::fs::write(dir.join(HISTORY_FILE), "[{ half a fi").unwrap();
+        assert!(load_history(&dir).is_empty());
+        assert!(dir.join("calibration_history.damaged.json").exists());
     }
 
     #[test]
