@@ -56,6 +56,9 @@ pub struct Studio {
     pub tab: Tab,
     pub status: Option<Status>,
     pub last_poll: f64,
+    /// a recorder is running, but it doesn't report to this folder
+    pub other_copy: bool,
+    pub opened_at: f64,
     /// recordings that couldn't be read, with the reason
     pub failed: BTreeMap<String, String>,
     /// smoothed curves for the Compare page, per session and analysis version
@@ -101,6 +104,8 @@ impl Studio {
             tab: Tab::Overview,
             status: None,
             last_poll: 0.0,
+            other_copy: false,
+            opened_at: now(),
             failed: BTreeMap::new(),
             kde: std::collections::HashMap::new(),
             working: None,
@@ -225,6 +230,8 @@ impl Studio {
             let was_file = self.status.as_ref().map(|s| s.file.clone()).unwrap_or_default();
             self.status = store::read_status(&self.base);
             let after = self.status.as_ref().map(|s| s.state.clone());
+            // give a recorder that just started time to report
+            self.other_copy = !self.demo && t - self.opened_at > 12.0 && !self.recorder_alive() && recorder::running();
             // a recording just ended: pick up the new session
             let busy = |s: Option<&str>| matches!(s, Some("recording") | Some("analysing"));
             // (or the next one started straight away)
@@ -283,6 +290,14 @@ impl Studio {
             Some(s) => s.state != "off" && store::unix_now().saturating_sub(s.updated_unix) < 10,
             None => false,
         }
+    }
+
+    /// Quits the copy from the other folder and starts this folder's recorder.
+    pub fn take_over(&mut self) {
+        recorder::take_over(&self.base);
+        self.opened_at = now();
+        self.other_copy = false;
+        self.toast("Switching to the Aim Lens in this folder.");
     }
 
     pub fn send(&mut self, cmd: usize) {
@@ -463,6 +478,39 @@ mod recorder {
 
     #[cfg(not(windows))]
     pub fn ensure_running(_base: &Path) {}
+
+    #[cfg(windows)]
+    pub fn running() -> bool {
+        !find().is_null()
+    }
+
+    #[cfg(not(windows))]
+    pub fn running() -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    pub fn take_over(base: &Path) {
+        let h = find();
+        if !h.is_null() {
+            unsafe { PostMessageW(h, WM_COMMAND, aimlens::store::cmd::QUIT, 0) };
+        }
+        let base = base.to_path_buf();
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if find().is_null() {
+                    break;
+                }
+            }
+            // its process ends a moment after its window
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            ensure_running(&base);
+        });
+    }
+
+    #[cfg(not(windows))]
+    pub fn take_over(_base: &Path) {}
 
     #[cfg(windows)]
     pub fn send(base: &Path, cmd: usize) -> Result<(), String> {

@@ -5,10 +5,11 @@
 //! Anti-cheat notes, by design:
 //! - mouse data comes only from RegisterRawInputDevices/GetRawInputData, the
 //!   standard Windows input API that any program may use;
-//! - the game is recognised by the title and class name of the window in
+//! - the game is recognised by the title, class and program name of the window in
 //!   front, or of the open windows while no game is in front
-//!   (GetForegroundWindow, EnumWindows, GetWindowTextW, GetClassNameW). No process
-//!   handle is opened;
+//!   (GetForegroundWindow, EnumWindows, GetWindowTextW, GetClassNameW). Program
+//!   names come from the Toolhelp list of running programs, the one Task
+//!   Manager shows. No process handle is opened;
 //! - nothing is injected, no game memory is read, nothing is drawn over the
 //!   game, no input is sent, no hooks are installed.
 
@@ -175,6 +176,9 @@ struct Session {
     started_tick: u64,
     /// the file couldn't be written (disk full, drive gone)
     write_failed: bool,
+    /// ticks in a row with the game in front and no mouse movement at all
+    still_ticks: u32,
+    moved: bool,
 }
 
 struct App {
@@ -210,6 +214,9 @@ struct App {
     /// windows seen in front lately (for setting up a game in the window)
     recent: Vec<store::RecentWindow>,
     front: (String, String),
+    /// the program that owns the window in front
+    front_pid: u32,
+    front_exe: String,
     /// message Explorer sends when the taskbar comes back after a restart
     taskbar_msg: u32,
 }
@@ -300,7 +307,7 @@ fn start_session(auto: bool) {
         if auto { "game came to the front" } else { "started by hand" },
         fmt(a.cfg.dpi), fmt(game.sens), fmt(game.ads), fmt(game.rpm)
     ));
-    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, rounds: 0, down_us: None, moves_since_tick: 0, rate: 0, started_tick: a.tick, write_failed: false });
+    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, rounds: 0, down_us: None, moves_since_tick: 0, rate: 0, started_tick: a.tick, write_failed: false, still_ticks: 0, moved: false });
     write_status(true);
 }
 
@@ -343,7 +350,7 @@ fn stop_session() {
     let mins = (a.tick - sess.started_tick) as f64 / 240.0;
     if count < 500 {
         let _ = std::fs::remove_file(&path);
-        log(&format!("recording stopped after {:.1} min with too little movement; not kept", mins));
+        log(&format!("recording stopped after {:.1} min with too little movement ({} mouse reports); not kept", mins, count));
         write_status(true);
         return;
     }
@@ -403,6 +410,7 @@ fn write_status(force: bool) {
         st.secs = (a.tick - sess.started_tick) / 4;
         st.reports_per_s = sess.rate;
         st.shots = sess.rounds;
+        st.no_mouse = !sess.moved && sess.still_ticks >= NO_MOUSE_TICKS;
         st.mb = sess.writer.count as f64 * 10.0 / 1e6;
         st.device = a.device_names.first().cloned().unwrap_or_default();
     } else if !a.analysing.is_empty() {
@@ -437,8 +445,37 @@ fn window_names(h: HWND) -> (String, String) {
     (String::from_utf16_lossy(&buf[..n.max(0) as usize]), String::from_utf16_lossy(&cb[..m.max(0) as usize]))
 }
 
+/// The running programs' file names by process number. This is the list Task
+/// Manager shows; it doesn't open any of the programs.
+fn program_names() -> std::collections::HashMap<u32, String> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut m = std::collections::HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return m;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e);
+        while ok != 0 {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            m.insert(e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..n]));
+            ok = Process32NextW(snap, &mut e);
+        }
+        CloseHandle(snap);
+    }
+    m
+}
+
+fn window_pid(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, &mut pid) };
+    pid
+}
+
 /// A known game that is open but not in front, found the same way as the one
-/// in front: by window title and class name.
+/// in front: by window title, class name and program name.
 fn find_open_game(cfg: &Config) -> String {
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         if IsWindowVisible(h) != 0 {
@@ -448,13 +485,18 @@ fn find_open_game(cfg: &Config) -> String {
     }
     let mut all: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(each), &mut all as *mut Vec<HWND> as LPARAM) };
+    let names = program_names();
     all.into_iter()
         .find_map(|h| {
             let (title, class) = window_names(h);
-            cfg.match_window(&title, &class).map(|g| g.name.clone())
+            let exe = names.get(&window_pid(h)).map(|s| s.as_str()).unwrap_or("");
+            cfg.match_front(&title, &class, exe).map(|g| g.name.clone())
         })
         .unwrap_or_default()
 }
+
+/// 20 seconds, at 4 ticks a second.
+const NO_MOUSE_TICKS: u32 = 80;
 
 fn on_timer() {
     let a = app();
@@ -463,10 +505,16 @@ fn on_timer() {
     if a.tick.is_multiple_of(8) && a.session.is_none() {
         a.cfg = Config::load(&a.base);
     }
-    // what is in front? (window title and class only, no access to the game process)
+    // what is in front? (window title, class and program name, no access to the game process)
     let fg = unsafe { GetForegroundWindow() };
     let (title, class) = if fg.is_null() { Default::default() } else { window_names(fg) };
-    a.game_in_front = a.cfg.match_window(&title, &class).cloned();
+    let pid = if fg.is_null() { 0 } else { window_pid(fg) };
+    if pid != a.front_pid {
+        a.front_pid = pid;
+        a.front_exe = program_names().remove(&pid).unwrap_or_default();
+    }
+    let exe = a.front_exe.clone();
+    a.game_in_front = a.cfg.match_front(&title, &class, &exe).cloned();
     if a.game_in_front.is_some() {
         a.front_tick = a.tick;
         a.open_game.clear();
@@ -480,14 +528,20 @@ fn on_timer() {
         }
     }
     // remember what came to the front, so the window can show why a game was or wasn't recognised
-    let short: String = title.chars().take(120).collect();
+    let mut short: String = title.chars().take(120).collect();
+    if short.trim().is_empty() && !exe.is_empty() {
+        short = format!("(no title) {exe}");
+    }
     // (not the desktop, the taskbar or the Alt+Tab switcher, which come between)
     let counts = !short.trim().is_empty() && !short.starts_with("Aim Lens") && !games::windows_shell(&class);
     if counts && (short.clone(), class.clone()) != a.front {
-        let rw = store::RecentWindow { title: short.clone(), class: class.clone(), game: a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default(), ignored: games::never_a_game(&title, &class) };
+        let rw = store::RecentWindow { title: short.clone(), class: class.clone(), exe: exe.clone(), game: a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default(), ignored: a.game_in_front.is_none() && games::never_a_game(&title, &class) };
         a.recent.retain(|w| !(w.title == rw.title && w.class == rw.class));
         if !rw.game.is_empty() {
-            log(&format!("{} came to the front (window class {})", rw.game, class));
+            log(&format!("{} came to the front (window class {}, program {})", rw.game, class, exe));
+        } else if !rw.ignored {
+            // without the title, which can be private; Settings shows it
+            log(&format!("another window came to the front (window class {}, program {}): not a known game", class, exe));
         }
         a.recent.insert(0, rw);
         a.recent.truncate(12);
@@ -499,7 +553,7 @@ fn on_timer() {
     // while recording, "in front" means the game being recorded is in front
     let is_game = match &a.session {
         Some(sess) => {
-            sess.game.titles.trim().is_empty() || (!games::never_a_game(&title, &class) && sess.game.matches_title(&title))
+            sess.game.titles.trim().is_empty() || sess.game.matches_exe(&exe) || (!games::never_a_game(&title, &class) && sess.game.matches_title(&title))
         }
         None => a.game_in_front.is_some(),
     };
@@ -528,6 +582,12 @@ fn on_timer() {
         balloon("Recording stopped", "Aim Lens couldn't write the recording. Is the disk full?");
     }
     if let Some(sess) = a.session.as_mut() {
+        if is_game && !sess.moved {
+            sess.still_ticks += 1;
+            if sess.still_ticks == NO_MOUSE_TICKS {
+                store::log(&a.base, "recorder", "the game is in front, but Windows sends no mouse movement");
+            }
+        }
         if a.tick.is_multiple_of(4) {
             sess.rate = sess.moves_since_tick;
             sess.moves_since_tick = 0;
@@ -577,6 +637,7 @@ fn on_raw(lparam: LPARAM) {
     }
     if dx != 0 || dy != 0 {
         sess.moves_since_tick += 1;
+        sess.moved = true;
     }
     if sess.writer.push(&Ev { t_us, dx, dy, flags, dev: idx as u8 }).is_err() {
         sess.write_failed = true;
@@ -767,7 +828,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         let a = Box::new(App {
             hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
             qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, calibrate: None, check: None,
-            game_in_front: None, analysing: String::new(), analysing_n: 0, open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
+            game_in_front: None, analysing: String::new(), analysing_n: 0, open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), front_pid: 0, front_exe: String::new(), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
         });
         APP = Box::into_raw(a);
         let cls = wide("AimLensMain");

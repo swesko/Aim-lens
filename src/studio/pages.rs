@@ -116,10 +116,13 @@ fn header(st: &mut Studio, ui: &mut Ui) {
         let s = st.status.clone().unwrap_or_default();
         let (text, col) = if st.demo {
             ("Demo: simulated sessions".to_string(), S7)
+        } else if !alive && st.other_copy {
+            ("Another copy of Aim Lens is recording into a different folder".to_string(), CRIT)
         } else if !alive {
             ("Recorder isn't running".to_string(), MUTED)
         } else {
             match s.state.as_str() {
+                "recording" if s.no_mouse => (format!("{} is in front, but no mouse movement arrives. Is the game running as administrator?", s.game), CRIT),
                 "recording" => (
                     format!(
                         "Recording {}  {:02}:{:02}  ·  {}  ·  ~{} rounds",
@@ -152,6 +155,9 @@ fn header(st: &mut Studio, ui: &mut Ui) {
             }
         };
         pill(ui, &text, col);
+        if !alive && st.other_copy && ui.small_button("Use this one").on_hover_text("Quits the other copy in the tray and starts the recorder from this folder").clicked() {
+            st.take_over();
+        }
         if alive && !st.demo && s.state == "waiting" && s.game.is_empty() && s.open_game.is_empty() && !old_recorder(&s) && ui.small_button("Game not recognised?").on_hover_text("Shows the windows Aim Lens saw in front, and lets you link one to a game").clicked() {
             st.tab = Tab::Settings;
             st.show_recent = true;
@@ -1523,7 +1529,7 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
                 }
             }
             ui.add_space(6.0);
-            ui.label(small("A game is recognised by its window title. Browsers, Discord and File Explorer are ignored, so a video or a store page about a game doesn't start a recording."));
+            ui.label(small("A game is recognised by its program name or window title. Browsers, Discord and File Explorer are ignored, so a video or a store page about a game doesn't start a recording."));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Open the Aim Lens folder").clicked() {
@@ -1571,10 +1577,10 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
                         changed |= ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(260.0)).changed();
                         ui.end_row();
                     }
-                    ui.label("Window title contains");
+                    ui.label("Window title or program");
                     ui.vertical(|ui| {
-                        changed |= ui.add(egui::TextEdit::singleline(&mut g.titles).hint_text("for example: Rainbow Six").desired_width(300.0)).changed();
-                        ui.label(small("Several texts? Separate them with commas. Hover the game in the taskbar to see its title."));
+                        changed |= ui.add(egui::TextEdit::singleline(&mut g.titles).hint_text("for example: Rainbow Six, or RainbowSix.exe").desired_width(300.0)).changed();
+                        ui.label(small("Text from the window title, or the program's .exe name. Separate several with commas."));
                     });
                     ui.end_row();
                     let (lo, hi) = g.sens_range();
@@ -1672,13 +1678,13 @@ fn recent_windows(st: &mut Studio, ui: &mut Ui, changed: &mut bool) {
         }
         let games: Vec<(String, String)> = st.cfg.games.iter().map(|g| (g.id.clone(), g.name.clone())).collect();
         egui::Grid::new("recent").striped(true).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
-            for h in ["Window title", "Window class", "Aim Lens saw", ""] {
+            for h in ["Window title", "Program", "Aim Lens saw", ""] {
                 ui.label(RichText::new(h).size(12.5).color(INK2));
             }
             ui.end_row();
             for (i, w) in recent.iter().enumerate() {
                 ui.add_sized([380.0, 18.0], egui::Label::new(RichText::new(&w.title).color(INK)).truncate()).on_hover_text(&w.title);
-                ui.label(RichText::new(&w.class).color(INK2).size(12.5));
+                ui.label(RichText::new(if w.exe.is_empty() { &w.class } else { &w.exe }).color(INK2).size(12.5)).on_hover_text(format!("Window class: {}", w.class));
                 if !w.game.is_empty() {
                     ui.label(RichText::new(&w.game).color(GOOD));
                 } else if w.ignored {
@@ -1691,7 +1697,7 @@ fn recent_windows(st: &mut Studio, ui: &mut Ui, changed: &mut bool) {
                         for (id, n) in &games {
                             if ui.selectable_label(false, n).clicked() {
                                 if let Some(g) = st.cfg.games.iter_mut().find(|g| &g.id == id) {
-                                    g.learn_title(&w.title);
+                                    g.learn_window(if w.title.starts_with("(no title)") { "" } else { &w.title }, &w.exe);
                                     g.enabled = true;
                                     *changed = true;
                                     st.open_game = Some(id.clone());
@@ -1706,7 +1712,7 @@ fn recent_windows(st: &mut Studio, ui: &mut Ui, changed: &mut bool) {
                 ui.end_row();
             }
         });
-        ui.label(small("Linking adds the window's title to that game. You can shorten it afterwards under the game's Set up, for example to just the game's name."));
+        ui.label(small("Linking adds the window's title and program name to that game. You can shorten it afterwards under the game's Set up, for example to just the game's name."));
     });
 }
 
