@@ -166,8 +166,10 @@ pub fn never_a_game(title: &str, class: &str) -> bool {
     if NOT_GAME_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c)) {
         return true;
     }
+    // only as the app's own name at the end ("… - Brave"), so a game whose
+    // title merely ends in such a word still counts
     let t = title.trim().to_lowercase();
-    NOT_GAME_TITLE_ENDS.iter().any(|e| t.ends_with(e))
+    NOT_GAME_TITLE_ENDS.iter().any(|e| t == *e || [" - ", " — ", " – ", " | "].iter().any(|sep| t.ends_with(&format!("{sep}{e}"))))
 }
 
 /// Lower case, without ® ™ ©, and with every kind of space (a no-break
@@ -244,6 +246,9 @@ mod tests {
         assert!(never_a_game("Call of Duty - YouTube", "SomethingElse"));
         assert!(!never_a_game("Call of Duty® HQ", "SomeGameClass"));
         assert!(never_a_game("Aim Lens", ""));
+        assert!(never_a_game("Some page — Brave", "X"));
+        assert!(!never_a_game("Shadow Opera", "UnrealWindow"));
+        assert!(!never_a_game("Be Brave", "UnityWndClass"));
         // CoD at 1600 DPI and 3.10: 27.9 cm; Valorant 800 DPI 0.4: 40.8 cm
         assert!((cm_per_360(1600.0, 3.1, 0.0066) - 27.93).abs() < 0.05);
         assert!((cm_per_360(800.0, 0.4, 0.07) - 40.82).abs() < 0.05);

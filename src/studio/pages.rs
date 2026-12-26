@@ -10,11 +10,7 @@ use aimlens::report;
 use aimlens::store::{self, cm_per_360, SessionData, SessionEntry};
 use egui::{vec2, Align, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 
-const CMD_START: usize = 110;
-const CMD_STOP: usize = 111;
-const CMD_AIMTEST: usize = 102;
-const CMD_CHECK: usize = 107;
-const CMD_CALIBRATE: usize = 108;
+use aimlens::store::cmd::{AIMTEST as CMD_AIMTEST, CALIBRATE as CMD_CALIBRATE, CHECK as CMD_CHECK, START_REC as CMD_START, STOP_REC as CMD_STOP};
 
 const LANDING_LABELS: [&str; 7] = ["far\nshort", "short", "a bit\nshort", "on\ntarget", "a bit\npast", "past", "far\npast"];
 const CTX_LABELS: [&str; 4] = ["stopped", "following", "still\nflicking", "correcting"];
@@ -138,6 +134,7 @@ fn header(st: &mut Studio, ui: &mut Ui) {
                 _ if old_recorder(&s) => ("Another version of the recorder is running: quit it in the tray, then open Aim Lens again".to_string(), CRIT),
                 "waiting" if s.paused => ("Stopped by you. Auto-record is back once you leave the game for 90 s".to_string(), S4),
                 "waiting" if s.game.is_empty() && !s.open_game.is_empty() => (format!("{} is open: recording starts when you go back to it", s.open_game), GOOD),
+                "analysing" => ("Analysing your session…".to_string(), S4),
                 "waiting" => (
                     if !s.game.is_empty() {
                         format!("{} in front", s.game)
@@ -358,7 +355,11 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
         let _ = kpi_r(&mut c[0], if d.flick_basis_shots { "Aimed flicks (shot or ADS)" } else { "Flicks" }, &d.flicks_judged.to_string(), &fl_note, tone)
             .on_hover_text(if d.flick_basis_shots { format!("Flicks followed within 0.6 s by a shot or by aiming down sights. {} of them had no shot, only aiming down sights.", d.ads_only_flicks) } else { "Too few aimed flicks, so these are all flicks up to 45°.".to_string() });
         let wt = if d.shake_head_pct > 60.0 { CRIT } else if d.shake_head_pct > 35.0 { WARN } else { GOOD };
-        kpi(&mut c[1], "Hand wobble (slow hip-fire aim)", &format!("{:.2} mm", d.shake_mm), &format!("crosshair {:.2}° · {:.0}% of a head at 30 m", d.shake_deg, d.shake_head_pct), Some(wt));
+        if d.shake_mm > 0.0 {
+            kpi(&mut c[1], "Hand wobble (slow hip-fire aim)", &format!("{:.2} mm", d.shake_mm), &format!("crosshair {:.2}° · {:.0}% of a head at 30 m", d.shake_deg, d.shake_head_pct), Some(wt));
+        } else {
+            kpi(&mut c[1], "Hand wobble (slow hip-fire aim)", "—", "no slow hip-fire aiming to measure", None);
+        }
         let mt = if d.moving_shot_pct > 30.0 { WARN } else { GOOD };
         kpi(&mut c[2], "Fired while still moving", &format!("{:.0}%", d.moving_shot_pct), &format!("~{} rounds · {} pulls", d.rounds.max(d.shots), d.shots), Some(mt));
         kpi(&mut c[3], "Settle after a flick", &format!("{:.0} ms", d.median_settle_ms), &format!("typical flick {:.0}°", d.median_flick_deg), None);
@@ -494,7 +495,7 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 .filter(|e| in_filter(st, e))
                 .filter(|e| {
                     e.meta.data.as_ref().map(|d| match cfg.game(&game_id_of(d)) {
-                        Some(g) => (d.sens - g.sens).abs() > 1e-6 || (d.dpi - cfg.dpi).abs() > 1e-6 || (g.right_ads && (d.ads - g.ads).abs() > 1e-6) || (d.rpm - g.rpm).abs() > 1e-6,
+                        Some(g) => (d.sens - g.sens).abs() > 1e-6 || (d.dpi - cfg.dpi).abs() > 1e-6 || (g.right_ads && d.right_ads && (d.ads - g.ads).abs() > 1e-6) || (d.rpm - g.rpm).abs() > 1e-6,
                         None => false,
                     }).unwrap_or(false)
                 })
@@ -764,6 +765,23 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
     }
     let named: Vec<(String, egui::Color32, SessionData)> = picked.iter().enumerate().map(|(i, e)| (e.label(), SERIES[i % SERIES.len()], e.meta.data.clone().unwrap())).collect();
     let accs: Vec<Option<f64>> = picked.iter().map(|e| e.meta.accuracy).collect();
+    // smoothed curves are costly: work them out once per session, not every frame
+    for (e, (_, _, d)) in picked.iter().zip(named.iter()) {
+        let key = format!("{}#{}", e.stem, d.version);
+        if !st.kde.contains_key(&(key.clone(), 0)) {
+            st.kde.insert((key.clone(), 0), density(&d.landings, -60.0, 60.0, 6.0));
+            st.kde.insert((key.clone(), 1), density(&d.settles, 0.0, 450.0, 25.0));
+        }
+    }
+    let mut kde: std::collections::HashMap<(String, u8), Vec<[f64; 2]>> = std::collections::HashMap::new();
+    for (e, (n, _, d)) in picked.iter().zip(named.iter()) {
+        let key = format!("{}#{}", e.stem, d.version);
+        for k in 0u8..2 {
+            if let Some(v) = st.kde.get(&(key.clone(), k)) {
+                kde.insert((n.clone(), k), v.clone());
+            }
+        }
+    }
 
     ui.horizontal_wrapped(|ui| {
         for (n, c, d) in &named {
@@ -798,9 +816,16 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
             for &(label, f, unit, higher_better) in rows {
                 ui.label(RichText::new(label).color(INK2));
                 let vals: Vec<f64> = named.iter().map(|(_, _, d)| f(d)).collect();
-                let best = if higher_better { vals.iter().cloned().fold(f64::MIN, f64::max) } else { vals.iter().cloned().fold(f64::MAX, f64::min) };
+                // a wobble of 0 means no slow-aim stretch was found, not a perfect hand
+                let missing = |v: f64| (label == "Hand wobble" || label.starts_with("Crosshair wobble")) && v <= 0.0;
+                let real: Vec<f64> = vals.iter().cloned().filter(|v| !missing(*v)).collect();
+                let best = if higher_better { real.iter().cloned().fold(f64::MIN, f64::max) } else { real.iter().cloned().fold(f64::MAX, f64::min) };
                 let neutral = label == "cm per 360°" || label.starts_with("Rounds per minute");
                 for v in &vals {
+                    if missing(*v) {
+                        ui.label(RichText::new("—").color(MUTED)).on_hover_text("No slow-aim stretch in this session to measure");
+                        continue;
+                    }
                     let txt = match unit {
                         " mm" => format!("{:.2}{}", v, unit),
                         "%" | " ms" => format!("{:.0}{}", v, unit),
@@ -828,13 +853,13 @@ fn compare(st: &mut Studio, ui: &mut Ui) {
 
     ui.columns(2, |c| {
         card(&mut c[0], "Where flicks first stop", "Smoothed share of flicks. Peaks right of 0 = going past the target.", |ui| {
-            let series: Vec<Series> = named.iter().map(|(n, col, d)| Series::new(n.clone(), *col, density(&d.landings, -60.0, 60.0, 6.0))).collect();
+            let series: Vec<Series> = named.iter().map(|(n, col, d)| Series::new(n.clone(), *col, kde.get(&(n.clone(), 0)).cloned().unwrap_or_else(|| density(&d.landings, -60.0, 60.0, 6.0)))).collect();
             lines(ui, "cmp_land", series, LineOpts {
                 height: 230.0, x_fmt: Box::new(|x| if x.abs() < 0.5 { "on target".into() } else if x < 0.0 { format!("{:.0}% short", -x) } else { format!("{:.0}% past", x) }), y_unit: "", vlines: vec![(0.0, MUTED)], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: true,
             });
         });
         card(&mut c[1], "Time to settle after a flick", "Smoothed share of flicks. Further left = steadier, faster stops.", |ui| {
-            let series: Vec<Series> = named.iter().map(|(n, col, d)| Series::new(n.clone(), *col, density(&d.settles, 0.0, 450.0, 25.0))).collect();
+            let series: Vec<Series> = named.iter().map(|(n, col, d)| Series::new(n.clone(), *col, kde.get(&(n.clone(), 1)).cloned().unwrap_or_else(|| density(&d.settles, 0.0, 450.0, 25.0)))).collect();
             lines(ui, "cmp_settle", series, LineOpts {
                 height: 230.0, x_fmt: Box::new(|x| format!("{x:.0} ms")), y_unit: "", vlines: vec![], y_min: Some(0.0), y_max: None, legend: false, x_whole: false, hide_y: true,
             });

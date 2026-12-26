@@ -52,14 +52,16 @@ const NIN_BALLOONUSERCLICK_: u32 = WM_USER + 5;
 const WM_TRAY: u32 = WM_APP + 1;
 const ID_TIMER: usize = 1;
 /// Commands, from the tray menu or from Studio (WM_COMMAND).
-pub const CMD_TOGGLE_REC: usize = 101;
-pub const CMD_AIMTEST: usize = 102;
-pub const CMD_OPEN_STUDIO: usize = 103;
-pub const CMD_CHECK: usize = 107;
-pub const CMD_CALIBRATE: usize = 108;
-pub const CMD_QUIT: usize = 202;
-pub const CMD_START_REC: usize = 110;
-pub const CMD_STOP_REC: usize = 111;
+pub const CMD_TOGGLE_REC: usize = store::cmd::TOGGLE_REC;
+pub const CMD_AIMTEST: usize = store::cmd::AIMTEST;
+pub const CMD_OPEN_STUDIO: usize = store::cmd::OPEN_STUDIO;
+pub const CMD_CHECK: usize = store::cmd::CHECK;
+pub const CMD_CALIBRATE: usize = store::cmd::CALIBRATE;
+pub const CMD_QUIT: usize = store::cmd::QUIT;
+pub const CMD_START_REC: usize = store::cmd::START_REC;
+pub const CMD_STOP_REC: usize = store::cmd::STOP_REC;
+/// a finished recording was analysed on the side thread (wparam 1 = ok)
+const WM_ANALYSED: u32 = WM_APP + 2;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -202,6 +204,8 @@ struct App {
     paused: bool,
     /// last tick with a known game in front
     front_tick: u64,
+    /// a finished recording being analysed on the side thread
+    analysing: String,
     /// windows seen in front lately (for setting up a game in the window)
     recent: Vec<store::RecentWindow>,
     front: (String, String),
@@ -330,15 +334,25 @@ fn stop_session() {
     }
     log(&format!("recording stopped after {:.1} min, {} mouse reports, about {} rounds", mins, count, sess.rounds));
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let entry = store::SessionEntry { stem, meta: store::load_meta(&path), size: 0, rec: path };
-    match store::analyse_session(&a.base, &entry) {
-        Ok(d) => {
-            log(&format!("analysed {}: {} flicks judged, {:.0}% past, {:.0}% short, wobble {:.2} mm", entry.stem, d.flicks_judged, d.over_pct, d.under_pct, d.shake_mm));
-            balloon("Aim Lens: your session is ready", "Click here, or the tray icon, to see it.");
-        }
-        Err(e) => log(&format!("analysis failed: {}", e)),
-    }
+    let entry = store::SessionEntry { stem: stem.clone(), meta: store::load_meta(&path), size: 0, rec: path };
+    // analyse on a side thread, so the tray stays responsive on long sessions
+    a.analysing = stem;
     write_status(true);
+    let base = a.base.clone();
+    let hwnd = a.hwnd as isize;
+    std::thread::spawn(move || {
+        let ok = match store::analyse_session(&base, &entry) {
+            Ok(d) => {
+                store::log(&base, "recorder", &format!("analysed {}: {} flicks judged, {:.0}% past, {:.0}% short, wobble {:.2} mm", entry.stem, d.flicks_judged, d.over_pct, d.under_pct, d.shake_mm));
+                1
+            }
+            Err(e) => {
+                store::log(&base, "recorder", &format!("analysis failed: {}", e));
+                0
+            }
+        };
+        unsafe { PostMessageW(hwnd as HWND, WM_ANALYSED, ok, 0) };
+    });
 }
 
 /// Windows is shutting down or signing out: save the file without analysing
@@ -375,6 +389,10 @@ fn write_status(force: bool) {
         st.shots = sess.rounds;
         st.mb = sess.writer.count as f64 * 10.0 / 1e6;
         st.device = a.device_names.first().cloned().unwrap_or_default();
+    } else if !a.analysing.is_empty() {
+        st.state = "analysing".into();
+        st.analysing = a.analysing.clone();
+        st.file = a.analysing.clone();
     } else if a.test.is_some() {
         st.state = "aimtest".into();
     } else if a.calibrate.is_some() {
@@ -659,6 +677,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             CMD_QUIT => quit(),
             _ => {}
         },
+        WM_ANALYSED => {
+            app().analysing.clear();
+            if wp == 1 {
+                balloon("Aim Lens: your session is ready", "Click here, or the tray icon, to see it.");
+            }
+            write_status(true);
+            return 0;
+        }
         WM_TRAY => {
             let ev = (lp as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP || ev == NIN_BALLOONUSERCLICK_ {
@@ -705,7 +731,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         let a = Box::new(App {
             hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
             qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, calibrate: None, check: None,
-            game_in_front: None, open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
+            game_in_front: None, analysing: String::new(), open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
         });
         APP = Box::into_raw(a);
         let cls = wide("AimLensMain");
@@ -823,7 +849,7 @@ fn start_test() {
     let mut rng = Rng::new(qpc() as u64);
     let mut mults = [0.85, 1.0, 1.15];
     for i in (1..mults.len()).rev() {
-        let j = (rng.next() % (i as u64 + 1)) as usize;
+        let j = (rng.next_u64() % (i as u64 + 1)) as usize;
         mults.swap(i, j);
     }
     let rounds = mults.iter().map(|&m| Round { mult: m, hits: 0, misses: 0, times: Vec::new(), evs: Vec::new() }).collect();
@@ -1141,6 +1167,9 @@ unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let rc = RECT { left: 0, top: 0, right: t.w, bottom: t.h };
                     ClipCursor(&rc);
                 }
+            } else {
+                // another window took the focus: let the pointer go
+                ClipCursor(null());
             }
         }
         _ => {}
@@ -1799,6 +1828,9 @@ unsafe extern "system" fn calibrate_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                     let rc = RECT { left: 0, top: 0, right: c.w, bottom: c.h };
                     ClipCursor(&rc);
                 }
+            } else {
+                // another window took the focus: let the pointer go
+                ClipCursor(null());
             }
         }
         _ => {}

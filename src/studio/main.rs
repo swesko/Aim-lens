@@ -58,6 +58,8 @@ pub struct Studio {
     pub last_poll: f64,
     /// recordings that couldn't be read, with the reason
     pub failed: BTreeMap<String, String>,
+    /// smoothed curves for the Compare page, per session and analysis version
+    pub kde: std::collections::HashMap<(String, u8), Vec<[f64; 2]>>,
     pub working: Option<(AnalysisRx, usize, usize)>,
     pub mouse_check: Option<(f64, f64, String)>,
     pub mousecheck_history: Vec<Vec<String>>,
@@ -100,6 +102,7 @@ impl Studio {
             status: None,
             last_poll: 0.0,
             failed: BTreeMap::new(),
+            kde: std::collections::HashMap::new(),
             working: None,
             mouse_check: None,
             mousecheck_history: Vec::new(),
@@ -131,6 +134,7 @@ impl Studio {
             self.current = self.sessions.iter().find(|e| e.meta.data.is_some()).or(self.sessions.first()).map(|e| e.stem.clone());
         }
         self.compare.retain(|c| self.sessions.iter().any(|e| &e.stem == c));
+        self.kde.clear();
         self.mouse_check = store::read_mouse_check(&self.base);
         self.mousecheck_history = store::read_csv(&self.base.join("mousecheck_history.csv"));
         self.aimtest_history = store::read_csv(&self.base.join("aimtest_history.csv"));
@@ -147,7 +151,7 @@ impl Studio {
 
     /// The recording the recorder is writing right now, if any.
     pub fn recording_now(&self) -> Option<String> {
-        self.status.as_ref().filter(|s| s.state == "recording" && self.recorder_alive()).map(|s| s.file.clone()).filter(|f| !f.is_empty())
+        self.status.as_ref().filter(|s| (s.state == "recording" || s.state == "analysing") && self.recorder_alive()).map(|s| s.file.clone()).filter(|f| !f.is_empty())
     }
 
     /// Analyses, in the background, every session whose saved result is
@@ -222,7 +226,8 @@ impl Studio {
             self.status = store::read_status(&self.base);
             let after = self.status.as_ref().map(|s| s.state.clone());
             // a recording just ended: pick up the new session
-            if before.as_deref() == Some("recording") && after.as_deref() != Some("recording") {
+            let busy = |s: Option<&str>| matches!(s, Some("recording") | Some("analysing"));
+            if busy(before.as_deref()) && !busy(after.as_deref()) {
                 self.reload();
                 if !was_file.is_empty() && self.sessions.iter().any(|e| e.stem == was_file) {
                     self.current = Some(was_file);

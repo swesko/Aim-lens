@@ -220,7 +220,7 @@ impl CalibrationSession {
         let max = sens_max.max(min * 2.0);
         let start = base_set.sens.clamp(min, max);
         let mut rng = Rng::new(seed);
-        let high_first = (rng.next() & 1) == 1;
+        let high_first = (rng.next_u64() & 1) == 1;
         CalibrationSession {
             game_id,
             game_name,
@@ -300,7 +300,7 @@ impl CalibrationSession {
             let run = self.finalize(date, id);
             RoundAdvance::Finished(run)
         } else {
-            self.high_first = (self.rng.next() & 1) == 1;
+            self.high_first = (self.rng.next_u64() & 1) == 1;
             RoundAdvance::NextStage {
                 completed: stage,
                 next_spread_pct: SPREADS[self.stage_idx] * 100.0,

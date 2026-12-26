@@ -9,8 +9,20 @@ use crate::rec;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Commands the window sends the tray recorder (WM_COMMAND ids).
+pub mod cmd {
+    pub const TOGGLE_REC: usize = 101;
+    pub const AIMTEST: usize = 102;
+    pub const OPEN_STUDIO: usize = 103;
+    pub const CHECK: usize = 107;
+    pub const CALIBRATE: usize = 108;
+    pub const START_REC: usize = 110;
+    pub const STOP_REC: usize = 111;
+    pub const QUIT: usize = 202;
+}
+
 /// Bump when the analysis changes, so cached results are rebuilt.
-pub const ANALYSIS_VERSION: u32 = 7;
+pub const ANALYSIS_VERSION: u32 = 8;
 
 // ---------------------------------------------------------------- settings
 
@@ -106,6 +118,10 @@ impl Default for Config {
     fn default() -> Self {
         Config { dpi: 800.0, auto: true, main: "cod".into(), games: games::BUILT_IN.iter().map(GameProfile::from_builtin).collect() }
     }
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn parse_bool(v: &str) -> bool {
@@ -314,6 +330,9 @@ pub struct Status {
     /// the recorder's version (empty before 2.3.1)
     #[serde(default)]
     pub version: String,
+    /// a finished recording the recorder is analysing now (its file stem)
+    #[serde(default)]
+    pub analysing: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -402,6 +421,9 @@ pub struct SessionData {
     /// none of its own
     #[serde(default)]
     pub rpm_from_settings: bool,
+    /// the right button counted as aiming down sights in this session
+    #[serde(default = "yes")]
+    pub right_ads: bool,
     /// the mouse check result the findings were written with (0 = none)
     #[serde(default)]
     pub checked_hz: f64,
@@ -675,6 +697,7 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
         round_miss_pct: sm.round_miss_pct,
         rpm: set.rpm,
         rpm_from_settings: setup.rpm_from_settings,
+        right_ads: set.right_ads,
         checked_hz: set.checked_hz,
         checked_steady: set.checked_steady,
         taps: sm.taps,
