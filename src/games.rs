@@ -1,7 +1,7 @@
 //! The games Aim Lens knows: how each one turns mouse counts into degrees,
-//! and how to recognise its window. The window is recognised by its title
-//! and class name only, which any program can read; Aim Lens never opens the
-//! game's process.
+//! and how to recognise its window. The window is recognised by its title,
+//! class name and program name, which any program can read; Aim Lens never
+//! opens the game's process.
 
 /// One built-in game.
 pub struct BuiltIn {
@@ -9,6 +9,8 @@ pub struct BuiltIn {
     pub name: &'static str,
     /// Text the game's window title contains (any of them, case ignored).
     pub titles: &'static [&'static str],
+    /// The game's program file. An entry that starts with "-" matches the end.
+    pub exes: &'static [&'static str],
     /// Other names a window title can start with (some versions of Call of
     /// Duty name the window after the game mode or the part of the series).
     pub starts: &'static [&'static str],
@@ -35,6 +37,8 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "cod",
         name: "Call of Duty",
         titles: &["Call of Duty"],
+        // cod.exe, and cod22-cod.exe, cod24-cod.exe… for the yearly games
+        exes: &["cod.exe", "-cod.exe", "ModernWarfare.exe", "BlackOpsColdWar.exe"],
         starts: &["Warzone", "Modern Warfare", "Black Ops"],
         yaw: 0.0066,
         sens_label: "Mouse sensitivity",
@@ -51,6 +55,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "valorant",
         name: "Valorant",
         titles: &["VALORANT"],
+        exes: &["VALORANT-Win64-Shipping.exe"],
         starts: &[],
         yaw: 0.07,
         sens_label: "Sensitivity",
@@ -67,6 +72,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "cs2",
         name: "Counter-Strike 2",
         titles: &["Counter-Strike 2"],
+        exes: &["cs2.exe"],
         starts: &[],
         yaw: 0.022,
         sens_label: "Sensitivity",
@@ -83,6 +89,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "apex",
         name: "Apex Legends",
         titles: &["Apex Legends"],
+        exes: &["r5apex.exe", "r5apex_dx12.exe"],
         starts: &[],
         yaw: 0.022,
         sens_label: "Mouse sensitivity",
@@ -99,6 +106,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "overwatch",
         name: "Overwatch 2",
         titles: &["Overwatch"],
+        exes: &["Overwatch.exe"],
         starts: &[],
         yaw: 0.0066,
         sens_label: "Sensitivity",
@@ -115,6 +123,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "fortnite",
         name: "Fortnite",
         titles: &["Fortnite"],
+        exes: &["FortniteClient-Win64-Shipping.exe"],
         starts: &[],
         yaw: 0.005555,
         sens_label: "X-axis sensitivity (%)",
@@ -131,6 +140,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "marvel",
         name: "Marvel Rivals",
         titles: &["Marvel Rivals", "Marvel-Win64"],
+        exes: &["Marvel-Win64-Shipping.exe"],
         starts: &[],
         yaw: 0.0175,
         sens_label: "Mouse sensitivity",
@@ -175,18 +185,28 @@ pub fn never_a_game(title: &str, class: &str) -> bool {
     NOT_GAME_TITLE_ENDS.iter().any(|e| t == *e || [" - ", " — ", " – ", " | "].iter().any(|sep| t.ends_with(&format!("{sep}{e}"))))
 }
 
+/// Characters that take no space on screen. Call of Duty puts one between all
+/// the letters of its window title and class name, and dozens at the end.
+fn invisible(ch: char) -> bool {
+    matches!(ch, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// A window title or class name as you see it, without invisible characters.
+pub fn clean(s: &str) -> String {
+    s.chars().filter(|&c| !invisible(c)).collect::<String>().trim().to_string()
+}
+
 /// Lower case, without ® ™ ©, and with every kind of space (a no-break
 /// space too) as one plain space, so "Call of Duty®" matches "call of duty".
 pub fn normalise(s: &str) -> String {
     let mut out = String::new();
     let mut space = false;
     for ch in s.chars() {
-        // symbols, and characters that take no space on screen
-        if matches!(ch, '®' | '™' | '©' | '\u{ad}' | '\u{200c}'..='\u{200f}' | '\u{2060}' | '\u{feff}') {
+        if matches!(ch, '®' | '™' | '©') || invisible(ch) {
             continue;
         }
         // a comma counts as a space: it separates the texts in a game's list
-        if ch.is_whitespace() || ch == '\u{200b}' || ch == ',' {
+        if ch.is_whitespace() || ch == ',' {
             space = true;
             continue;
         }
@@ -213,6 +233,17 @@ pub fn title_starts(title: &str, names: &[&str]) -> bool {
     names.iter().any(|n| {
         t.strip_prefix(&normalise(n)).map(|rest| !rest.starts_with(char::is_alphabetic) && !rest.contains(" - ") && !rest.contains(" – ")).unwrap_or(false)
     })
+}
+
+/// Is this program file one of these?
+pub fn exe_matches(exe: &str, names: &[&str]) -> bool {
+    let e = exe.trim().to_lowercase();
+    !e.is_empty() && names.iter().any(|n| if n.starts_with('-') { e.ends_with(&n.to_lowercase()) } else { e == n.to_lowercase() })
+}
+
+/// Programs that run many different apps, so their name says nothing.
+pub fn shared_exe(exe: &str) -> bool {
+    exe.trim().is_empty() || exe_matches(exe, &["javaw.exe", "java.exe", "ApplicationFrameHost.exe", "explorer.exe", "python.exe", "pythonw.exe", "steam.exe", "Battle.net.exe", "wine64-preloader"])
 }
 
 /// Parts of Windows itself that come to the front between programs: desktop,
@@ -260,6 +291,17 @@ mod tests {
         assert!(never_a_game("Call of Duty notes.txt - Notepad", "Notepad"));
         assert!(never_a_game("Call of Duty notes.txt – Notizen", "Notepad"));
         assert_eq!((sens_text(6.0), sens_text(0.365), sens_text(100.0)), ("6".into(), "0.365".into(), "100".into()));
+        // the real title and class, as seen on a PC in December 2026
+        let real = "C\u{200b}a\u{200b}l\u{200b}l\u{200b} \u{200b}o\u{200b}f\u{200b} \u{200b}D\u{200b}u\u{200b}t\u{200b}y\u{200b}®\u{200b}\u{200b}\u{200b}";
+        assert!(title_matches(real, "Call of Duty"));
+        assert_eq!(clean(real), "Call of Duty®");
+        assert_eq!(clean("\u{200b}C\u{200b}O\u{200b}D\u{200b}\u{200b}"), "COD");
+        for exe in ["cod.exe", "COD.exe", "cod24-cod.exe"] {
+            assert!(exe_matches(exe, cod.exes), "{exe}");
+        }
+        for exe in ["", "code.exe", "codex.exe", "cod.exe.txt"] {
+            assert!(!exe_matches(exe, cod.exes), "{exe}");
+        }
         assert!(windows_shell("XamlExplorerHostIslandWindow"));
         assert!(never_a_game("Call of Duty: Black Ops 7 - Steam - Google Chrome", "Chrome_WidgetWin_1"));
         assert!(never_a_game("Call of Duty - YouTube", "SomethingElse"));

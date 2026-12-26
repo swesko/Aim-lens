@@ -1,4 +1,4 @@
-Aim Lens 2.3.3
+Aim Lens 2.3.5
 ==============
 
 Two files that go in the same folder:
@@ -36,7 +36,7 @@ What's new in 2.3
 - Game not recognised? The header now shows the last window that was in front,
   and Settings has "Windows seen in front": bring the game to the front for a
   few seconds, come back, find its window in the list and pick the game under
-  "This is…". Aim Lens adds that window title to the game.
+  "This is…". Aim Lens adds that window title and program name to the game.
 - Window titles with ®, ™ or special spaces now match ("Call of Duty®").
 - Note: while you look at the Aim Lens window, the game isn't in front, so the
   header says "Waiting". A recording shows "Recording" while the game is in
@@ -123,9 +123,10 @@ Everyday use
 Anti-cheat
 ----------
 The recorder reads mouse movement and clicks through Windows Raw Input (the
-standard input any program can use) and checks the title and class name of the
-window in front. While no game is in front it also looks through the titles of
-the open windows, to tell you when a game is open behind another window.
+standard input any program can use) and checks the title, class name and program
+name of the window in front. Program names come from the list of running programs
+that Task Manager also shows. While no game is in front it also looks through the
+open windows, to tell you when a game is open behind another window.
 It never opens or reads the game, injects nothing, draws nothing over the game,
 installs no hooks or drivers, sends no input and needs no administrator rights.
 The window reads only Aim Lens's own files. Only each game's maker can say for

@@ -33,7 +33,8 @@ pub struct GameProfile {
     /// "cod", "valorant"… for built-in games, "custom1"… for added ones
     pub id: String,
     pub name: String,
-    /// text the window title contains, comma-separated
+    /// text the window title contains, or a program name such as "game.exe",
+    /// comma-separated
     pub titles: String,
     /// degrees per mouse count at sensitivity 1
     pub yaw: f64,
@@ -46,6 +47,20 @@ pub struct GameProfile {
     pub rpm: f64,
     /// recognised automatically
     pub enabled: bool,
+}
+
+/// 2.3.3 and older saved a linked title with its invisible characters. Takes
+/// them out, and drops such a title if an earlier text already covers it.
+fn tidy_titles(list: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for part in list.split(',').map(str::trim) {
+        let c = games::clean(part);
+        if c != part && (c.is_empty() || games::title_matches(&c, &out.join(","))) {
+            continue;
+        }
+        out.push(c);
+    }
+    out.join(", ")
 }
 
 impl GameProfile {
@@ -70,10 +85,26 @@ impl GameProfile {
     pub fn matches_title(&self, title: &str) -> bool {
         games::title_matches(title, &self.titles) || self.builtin().map(|b| games::title_starts(title, b.starts)).unwrap_or(false)
     }
+    /// Is this program file this game's: a known one, or one in the list?
+    pub fn matches_exe(&self, exe: &str) -> bool {
+        self.builtin().map(|b| games::exe_matches(exe, b.exes)).unwrap_or(false)
+            || self.titles.split(',').map(str::trim).any(|t| t.to_lowercase().ends_with(".exe") && !t.starts_with('-') && games::exe_matches(exe, &[t]))
+    }
+    /// Links a window seen on this PC to the game: by its title and, unless many
+    /// apps share it, its program name, which stays the same when the title changes.
+    pub fn learn_window(&mut self, title: &str, exe: &str) {
+        self.learn_title(title);
+        if !games::shared_exe(exe) && !exe.contains(',') && exe.to_lowercase().ends_with(".exe") && !self.matches_exe(exe) {
+            if !self.titles.trim().is_empty() {
+                self.titles.push_str(", ");
+            }
+            self.titles.push_str(exe.trim());
+        }
+    }
     /// Adds a window title seen on this PC to the texts that recognise the game.
     pub fn learn_title(&mut self, title: &str) {
         // commas separate the texts, so the title can't keep its own
-        let t = title.replace(',', " ").trim().to_string();
+        let t = games::clean(&title.replace(',', " "));
         if t.is_empty() || self.matches_title(&t) {
             return;
         }
@@ -189,7 +220,7 @@ impl Config {
                         "fov" => g.fov = parse_pos(v).unwrap_or(g.fov),
                         "right_ads" => g.right_ads = parse_bool(v),
                         "rpm" => g.rpm = v.parse::<f64>().ok().filter(|r| r.is_finite() && *r >= 0.0).unwrap_or(g.rpm),
-                        "titles" => g.titles = v.to_string(),
+                        "titles" => g.titles = tidy_titles(v),
                         "name" if custom => g.name = v.to_string(),
                         "yaw" if custom => g.yaw = parse_pos(v).unwrap_or(g.yaw),
                         _ => {}
@@ -248,6 +279,12 @@ impl Config {
             return None;
         }
         self.games.iter().filter(|g| g.enabled).find(|g| g.matches_title(title))
+    }
+
+    /// The same with the program's file name, which is the surest sign: it works
+    /// when the title is empty, translated or new.
+    pub fn match_front(&self, title: &str, class: &str, exe: &str) -> Option<&GameProfile> {
+        self.games.iter().filter(|g| g.enabled).find(|g| g.matches_exe(exe)).or_else(|| self.match_window(title, class))
     }
 
     /// Adds an empty custom game and returns its id.
@@ -333,12 +370,18 @@ pub struct Status {
     /// a finished recording the recorder is analysing now (its file stem)
     #[serde(default)]
     pub analysing: String,
+    /// recording with the game in front, but Windows sends no mouse movement
+    #[serde(default)]
+    pub no_mouse: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RecentWindow {
     pub title: String,
     pub class: String,
+    /// the program's file name
+    #[serde(default)]
+    pub exe: String,
     /// the game it was recognised as, or empty
     pub game: String,
     /// skipped on purpose (browser, chat app, File Explorer)
@@ -879,6 +922,37 @@ mod tests {
         assert_eq!(g.titles, "Call of Duty, CoD  Season 1");
         let c = Config::parse(&c.to_text());
         assert_eq!(c.match_window("CoD, Season 1", "X").map(|g| g.id.as_str()), Some("cod"));
+    }
+
+    #[test]
+    fn titles_with_invisible_characters_are_tidied() {
+        let real = "C\u{200b}a\u{200b}l\u{200b}l\u{200b} \u{200b}o\u{200b}f\u{200b} \u{200b}D\u{200b}u\u{200b}t\u{200b}y\u{200b}®\u{200b}\u{200b}";
+        let c = Config::parse(&format!("game.cod.titles=Call of Duty, {real}, My window\ngame.cs2.titles=One, One more\n"));
+        let titles = |id: &str| c.games.iter().find(|g| g.id == id).unwrap().titles.clone();
+        assert_eq!(titles("cod"), "Call of Duty, My window");
+        assert_eq!(titles("cs2"), "One, One more");
+        assert_eq!(Config::default().match_window(real, "COD").map(|g| g.id.as_str()), Some("cod"));
+    }
+
+    #[test]
+    fn a_game_is_known_by_its_program() {
+        let mut c = Config::default();
+        let id = |c: &Config, t: &str, e: &str| c.match_front(t, "X", e).map(|g| g.id.clone()).unwrap_or_default();
+        assert_eq!(id(&c, "", "cod.exe"), "cod");
+        assert_eq!(id(&c, "Some new name", "cod25-cod.exe"), "cod");
+        assert_eq!(id(&c, "Call of Duty", ""), "cod");
+        assert_eq!(id(&c, "", "notepad.exe"), "");
+        // linking a window without a title
+        let g = c.games.iter_mut().find(|g| g.id == "cs2").unwrap();
+        g.learn_window("", "newgame.exe");
+        g.learn_window("Odd title", "javaw.exe");
+        assert_eq!(g.titles, "Counter-Strike 2, newgame.exe, Odd title");
+        let c = Config::parse(&c.to_text());
+        assert_eq!(id(&c, "", "NewGame.exe"), "cs2");
+        assert_eq!(id(&c, "", "javaw.exe"), "");
+        // a game that is switched off isn't recognised by its program either
+        let c = Config::parse("game.cod.enabled=0\n");
+        assert_eq!(id(&c, "", "cod.exe"), "");
     }
 
     #[test]

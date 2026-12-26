@@ -350,7 +350,7 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
         h += "</table><p class=\"note\">Compare sessions with similar play. Change one thing at a time, and give a new sensitivity three or four sessions before you judge it.</p></div>";
     }
 
-    h += r#"<h2>How Aim Lens works</h2><div class="card"><p class="explain">It only listens to your mouse through the standard Windows input that any program can use (Raw Input), and checks the title of the window in front. It never opens, reads or changes the game, draws nothing over it, and sends no input. That is why it can't see hits: every "miss" here is an estimate from how your mouse moved around each click. For true hit counts, use the Aim test in Aim Lens.</p>
+    h += r#"<h2>How Aim Lens works</h2><div class="card"><p class="explain">It only listens to your mouse through the standard Windows input that any program can use (Raw Input), and checks the title and program name of the window in front. It never opens, reads or changes the game, draws nothing over it, and sends no input. That is why it can't see hits: every "miss" here is an estimate from how your mouse moved around each click. For true hit counts, use the Aim test in Aim Lens.</p>
 <p class="note">Turn angles use the "#;
     h += &format!("{} sensitivity scale ({}° per count at sensitivity 1).", esc(game), set.yaw);
     h += r#" Thresholds such as "35% past" are starting points from aiming research and common coaching advice, not hard rules.</p></div>"#;

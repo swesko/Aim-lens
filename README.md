@@ -28,7 +28,7 @@ On Windows, unzip both `.exe` files into one folder (for example `Documents\AimL
   - **Aim test**: real hits and misses at your sensitivity, 15% lower and 15% higher, without telling you which is which.
   - **Calibrate**: a 5-stage blind adaptive sensitivity finder (±35% down to ±5%) that scores accuracy, speed and flick control automatically, plots how it converged, saves history and applies the recommended sensitivity in one click.
   - **Mouse check**: your mouse's real report rate in about 4 seconds.
-  - **Settings**: mouse DPI and a games list with each game's sensitivity, ADS multiplier, fire rate, field of view and window title. "Windows seen in front" links a game's window in one click if it isn't recognised.
+  - **Settings**: mouse DPI and a games list with each game's sensitivity, ADS multiplier, fire rate, field of view and window title or program. "Windows seen in front" links a game's window in one click if it isn't recognised.
 
 | Sessions | Compare |
 |---|---|
@@ -54,12 +54,12 @@ The screenshots show simulated sessions.
 | Fortnite (X-axis sensitivity in %) | 0.005555 | yes |
 | Marvel Rivals | 0.0175 | no |
 
-For any other game, **Add another game** asks for its window title and the distance your mouse travels for a full 360° turn, and works out the game's scale from that.
+For any other game, **Add another game** asks for its window title or program name (like `game.exe`) and the distance your mouse travels for a full 360° turn, and works out the game's scale from that.
 
 ## Anti-cheat safety
 
 - Reads the mouse with standard Windows Raw Input, like any program can.
-- Spots the game only by window titles and class names: the window in front, and the other open windows while no game is in front.
+- Spots the game only by window titles, class names and program names (the list Task Manager shows): the window in front, and the other open windows while no game is in front.
 - Never opens or reads the game process, draws no overlay, sends no input, installs no hooks or drivers, needs no admin rights.
 
 Only each game's maker can say for certain what its anti-cheat accepts.

@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "aimlens"
-version = "2.3.3"
+version = "2.3.5"
 dependencies = [
  "chrono",
  "eframe",
