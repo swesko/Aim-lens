@@ -435,7 +435,7 @@ fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, re
 
 // ---------------------------------------------------------------- persistence
 
-const HISTORY_FILE: &str = "calibration_history.json";
+pub const HISTORY_FILE: &str = "calibration_history.json";
 
 /// One run is too noisy to be sure: a player with no real preference still gets
 /// a clear-looking result. "High" confidence needs two earlier runs, on other

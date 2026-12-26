@@ -12,10 +12,10 @@ Get the latest version from the [Releases](../../releases) page.
 
 | File | What it is |
 |---|---|
-| `AimLens-<version>-win-x64.zip` | The full app for Windows 10 and 11: the tray recorder and the window. |
+| `AimLens-Setup.exe` | The full app for Windows 10 and 11: the tray recorder and the window. |
 | `AimLens-<version>-linux-x64.zip` | The window and the command-line reports for Linux, to look at sessions recorded on Windows. Recording itself needs Windows. |
 
-On Windows, unzip both `.exe` files into one folder (for example `Documents\AimLens`) and open `AimLensStudio.exe`. The files aren't signed, so Windows may show "Windows protected your PC": click **More info**, then **Run anyway**.
+On Windows, double-click `AimLens-Setup.exe`, for the first install and for every update. It finds the folder Aim Lens is already in and updates it there; sessions and settings stay. If you have several Aim Lens folders, it offers to copy their sessions into one. It needs no administrator rights. The file isn't signed, so Windows may show "Windows protected your PC": click **More info**, then **Run anyway**.
 
 ## What you get
 
@@ -79,6 +79,14 @@ cargo build --release
 
 The second line makes the Windows `.exe` files (cross-compiled with mingw). The third builds the Linux window and command line.
 
+To make the setup file, attach the programs to it:
+
+```
+R=target/x86_64-pc-windows-gnu/release
+target/release/AimLensSetup --pack AimLens-Setup.exe $R/AimLensSetup.exe $R/AimLens.exe $R/AimLensStudio.exe USER-GUIDE.txt
+```
+
+- `src/setup.rs`, `src/install.rs`: the setup file.
 - `src/main.rs`, `src/win.rs`: tray recorder, Aim test and mouse check (Windows only).
 - `src/studio/`: the window (egui).
 - `src/analysis.rs`: the analysis. `src/games.rs`: the games list and each game's scale. `src/store.rs`: settings and the session index. `src/synth.rs`: simulated players for tests.
