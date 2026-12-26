@@ -10,7 +10,7 @@ mod theme;
 mod widgets;
 
 use aimlens::store::{self, Config, SessionData, SessionEntry, Status};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -40,6 +40,8 @@ pub struct Edit {
     pub rpm: f64,
 }
 
+type AnalysisRx = Receiver<(String, Result<SessionData, String>)>;
+
 pub struct Studio {
     pub base: PathBuf,
     pub cfg: Config,
@@ -50,7 +52,12 @@ pub struct Studio {
     pub tab: Tab,
     pub status: Option<Status>,
     pub last_poll: f64,
-    pub working: Option<(Receiver<(String, Result<SessionData, String>)>, usize, usize)>,
+    /// recordings that couldn't be read, with the reason
+    pub failed: BTreeMap<String, String>,
+    pub working: Option<(AnalysisRx, usize, usize)>,
+    pub mouse_check: Option<(f64, f64, String)>,
+    pub mousecheck_history: Vec<Vec<String>>,
+    pub aimtest_history: Vec<Vec<String>>,
     pub log_lines: Vec<String>,
     pub log_filter: String,
     pub search: String,
@@ -86,7 +93,11 @@ impl Studio {
             tab: Tab::Overview,
             status: None,
             last_poll: 0.0,
+            failed: BTreeMap::new(),
             working: None,
+            mouse_check: None,
+            mousecheck_history: Vec::new(),
+            aimtest_history: Vec::new(),
             log_lines: Vec::new(),
             log_filter: String::new(),
             search: String::new(),
@@ -114,6 +125,9 @@ impl Studio {
             self.current = self.sessions.iter().find(|e| e.meta.data.is_some()).or(self.sessions.first()).map(|e| e.stem.clone());
         }
         self.compare.retain(|c| self.sessions.iter().any(|e| &e.stem == c));
+        self.mouse_check = store::read_mouse_check(&self.base);
+        self.mousecheck_history = store::read_csv(&self.base.join("mousecheck_history.csv"));
+        self.aimtest_history = store::read_csv(&self.base.join("aimtest_history.csv"));
         self.log_lines = store::read_log(&self.base, 2000);
     }
 
@@ -121,16 +135,20 @@ impl Studio {
         self.sessions.iter().find(|e| e.stem == stem)
     }
 
-    /// Analyses, in the background, every session whose saved result is
-    /// missing or older than this version.
     /// The recording the recorder is writing right now, if any.
     pub fn recording_now(&self) -> Option<String> {
         self.status.as_ref().filter(|s| s.state == "recording" && self.recorder_alive()).map(|s| s.file.clone()).filter(|f| !f.is_empty())
     }
 
+    /// Analyses, in the background, every session whose saved result is
+    /// missing, older than this version or out of date.
     pub fn analyse_stale(&mut self) {
-        let busy = self.recording_now();
-        let todo: Vec<SessionEntry> = self.sessions.iter().filter(|e| !e.fresh() && Some(&e.stem) != busy.as_ref()).cloned().collect();
+        // settings not saved yet would make the results out of date again
+        if self.working.is_some() || self.cfg_dirty_at.is_some() {
+            return;
+        }
+        let (hz, steady) = self.mouse_check.as_ref().map(|m| (m.0, m.1)).unwrap_or((0.0, 0.0));
+        let todo: Vec<SessionEntry> = self.sessions.iter().filter(|e| e.stale(&self.cfg, hz, steady) && !self.failed.contains_key(&e.stem)).cloned().collect();
         self.analyse(todo);
     }
 
@@ -166,7 +184,10 @@ impl Studio {
                         *done += 1;
                         match r {
                             Ok(_) => store::log(&self.base, "window", &format!("analysed {}", stem)),
-                            Err(e) => store::log(&self.base, "window", &format!("could not analyse {}: {}", stem, e)),
+                            Err(e) => {
+                                store::log(&self.base, "window", &format!("could not analyse {}: {}", stem, e));
+                                self.failed.insert(stem, e);
+                            }
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -179,25 +200,36 @@ impl Studio {
             if *done >= *total || finished {
                 self.working = None;
                 self.reload();
+                // sessions edited in the meantime
+                self.analyse_stale();
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         if t - self.last_poll > 1.0 {
             self.last_poll = t;
             let before = self.status.as_ref().map(|s| s.state.clone());
+            let was_file = self.status.as_ref().map(|s| s.file.clone()).unwrap_or_default();
             self.status = store::read_status(&self.base);
             let after = self.status.as_ref().map(|s| s.state.clone());
             // a recording just ended: pick up the new session
             if before.as_deref() == Some("recording") && after.as_deref() != Some("recording") {
                 self.reload();
-                self.current = self.sessions.first().map(|e| e.stem.clone());
-                self.toast("Your new session is ready.");
+                if !was_file.is_empty() && self.sessions.iter().any(|e| e.stem == was_file) {
+                    self.current = Some(was_file);
+                    self.toast("Your new session is ready.");
+                } else if !was_file.is_empty() {
+                    self.toast("That recording had too little movement, so it wasn't kept.");
+                }
+                self.analyse_stale();
             }
             if self.tab == Tab::Log {
                 self.log_lines = store::read_log(&self.base, 2000);
             }
-            if before.as_deref() == Some("aimtest") || before.as_deref() == Some("check") {
+            let ended_tool = (before.as_deref() == Some("aimtest") && after.as_deref() != Some("aimtest"))
+                || (before.as_deref() == Some("check") && after.as_deref() != Some("check"));
+            if ended_tool {
                 self.reload();
+                self.analyse_stale();
             }
         }
         // save settings a moment after the last change
@@ -208,6 +240,7 @@ impl Studio {
                 let on: Vec<String> = self.cfg.games.iter().filter(|g| g.enabled).map(|g| format!("{} {}", g.name, g.sens)).collect();
                 store::log(&self.base, "window", &format!("settings saved: DPI {}, games: {}", self.cfg.dpi, on.join(", ")));
                 self.toast("Saved. New recordings use these settings.");
+                self.analyse_stale();
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(1000));
@@ -246,6 +279,13 @@ impl eframe::App for Studio {
         }
         self.poll(&ctx);
         pages::frame(self, ui);
+    }
+
+    /// A setting changed just before the window closes still has to be saved.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.cfg_dirty_at.take().is_some() {
+            self.cfg.save(&self.base);
+        }
     }
 }
 

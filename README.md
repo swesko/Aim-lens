@@ -58,7 +58,7 @@ For any other game, **Add another game** asks for its window title and the dista
 ## Anti-cheat safety
 
 - Reads the mouse with standard Windows Raw Input, like any program can.
-- Spots the game only by the title and class name of the window in front.
+- Spots the game only by window titles and class names: the window in front, and the other open windows while no game is in front.
 - Never opens or reads the game process, draws no overlay, sends no input, installs no hooks or drivers, needs no admin rights.
 
 Only each game's maker can say for certain what its anti-cheat accepts.

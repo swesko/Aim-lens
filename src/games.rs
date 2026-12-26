@@ -9,6 +9,9 @@ pub struct BuiltIn {
     pub name: &'static str,
     /// Text the game's window title contains (any of them, case ignored).
     pub titles: &'static [&'static str],
+    /// Other names a window title can start with (some versions of Call of
+    /// Duty name the window after the game mode or the part of the series).
+    pub starts: &'static [&'static str],
     /// Degrees the view turns per mouse count at sensitivity 1.
     pub yaw: f64,
     pub sens_label: &'static str,
@@ -32,6 +35,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "cod",
         name: "Call of Duty",
         titles: &["Call of Duty"],
+        starts: &["Warzone", "Modern Warfare", "Black Ops"],
         yaw: 0.0066,
         sens_label: "Mouse sensitivity",
         sens_min: 0.5,
@@ -47,6 +51,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "valorant",
         name: "Valorant",
         titles: &["VALORANT"],
+        starts: &[],
         yaw: 0.07,
         sens_label: "Sensitivity",
         sens_min: 0.05,
@@ -62,6 +67,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "cs2",
         name: "Counter-Strike 2",
         titles: &["Counter-Strike 2"],
+        starts: &[],
         yaw: 0.022,
         sens_label: "Sensitivity",
         sens_min: 0.1,
@@ -77,6 +83,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "apex",
         name: "Apex Legends",
         titles: &["Apex Legends"],
+        starts: &[],
         yaw: 0.022,
         sens_label: "Mouse sensitivity",
         sens_min: 0.1,
@@ -92,6 +99,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "overwatch",
         name: "Overwatch 2",
         titles: &["Overwatch"],
+        starts: &[],
         yaw: 0.0066,
         sens_label: "Sensitivity",
         sens_min: 1.0,
@@ -107,6 +115,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "fortnite",
         name: "Fortnite",
         titles: &["Fortnite"],
+        starts: &[],
         yaw: 0.005555,
         sens_label: "X-axis sensitivity (%)",
         sens_min: 0.5,
@@ -122,6 +131,7 @@ pub const BUILT_IN: &[BuiltIn] = &[
         id: "marvel",
         name: "Marvel Rivals",
         titles: &["Marvel Rivals", "Marvel-Win64"],
+        starts: &[],
         yaw: 0.0175,
         sens_label: "Mouse sensitivity",
         sens_min: 0.1,
@@ -166,10 +176,12 @@ pub fn normalise(s: &str) -> String {
     let mut out = String::new();
     let mut space = false;
     for ch in s.chars() {
-        if matches!(ch, '®' | '™' | '©') {
+        // symbols, and characters that take no space on screen
+        if matches!(ch, '®' | '™' | '©' | '\u{ad}' | '\u{200c}'..='\u{200f}' | '\u{2060}' | '\u{feff}') {
             continue;
         }
-        if ch.is_whitespace() || ch == '\u{200b}' {
+        // a comma counts as a space: it separates the texts in a game's list
+        if ch.is_whitespace() || ch == '\u{200b}' || ch == ',' {
             space = true;
             continue;
         }
@@ -186,6 +198,20 @@ pub fn normalise(s: &str) -> String {
 pub fn title_matches(title: &str, list: &str) -> bool {
     let t = normalise(title);
     list.split(',').map(normalise).any(|s| !s.is_empty() && t.contains(&s))
+}
+
+/// Does a window title start with one of these names?
+pub fn title_starts(title: &str, names: &[&str]) -> bool {
+    let t = normalise(title);
+    names.iter().any(|n| t.starts_with(&normalise(n)))
+}
+
+/// Parts of Windows itself that come to the front between programs: desktop,
+/// taskbar, Start and the Alt+Tab switcher.
+const WINDOWS_SHELL_CLASSES: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "MultitaskingViewFrame", "XamlExplorerHostIslandWindow", "ForegroundStaging", "TaskSwitcherWnd", "Windows.UI.Core.CoreWindow"];
+
+pub fn windows_shell(class: &str) -> bool {
+    WINDOWS_SHELL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
 }
 
 /// cm of mouse travel for a full 360° turn.
@@ -209,6 +235,11 @@ mod tests {
         assert!(title_matches("VALORANT  ", "valorant"));
         assert!(title_matches("Marvel Rivals", "Marvel Rivals, Marvel-Win64"));
         assert!(!title_matches("Notepad", " , "));
+        assert!(title_matches("Call\u{200b} of\u{2060} Duty®  HQ", "Call of Duty"));
+        let cod = builtin("cod").unwrap();
+        assert!(title_starts("Warzone™", cod.starts));
+        assert!(!title_starts("notes about warzone - Notepad", cod.starts));
+        assert!(windows_shell("XamlExplorerHostIslandWindow"));
         assert!(never_a_game("Call of Duty: Black Ops 7 - Steam - Google Chrome", "Chrome_WidgetWin_1"));
         assert!(never_a_game("Call of Duty - YouTube", "SomethingElse"));
         assert!(!never_a_game("Call of Duty® HQ", "SomeGameClass"));

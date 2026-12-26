@@ -6,7 +6,8 @@
 //! - mouse data comes only from RegisterRawInputDevices/GetRawInputData, the
 //!   standard Windows input API that any program may use;
 //! - the game is recognised by the title and class name of the window in
-//!   front (GetForegroundWindow + GetWindowTextW + GetClassNameW). No process
+//!   front, or of the open windows while no game is in front
+//!   (GetForegroundWindow, EnumWindows, GetWindowTextW, GetClassNameW). No process
 //!   handle is opened;
 //! - nothing is injected, no game memory is read, nothing is drawn over the
 //!   game, no input is sent, no hooks are installed.
@@ -126,7 +127,7 @@ fn read_raw(lparam: LPARAM) -> Option<Raw> {
             dx: m.lLastX,
             dy: m.lLastY,
             buttons: m.Anonymous.Anonymous.usButtonFlags,
-            absolute: (m.usFlags as u16) & MOUSE_ABSOLUTE != 0,
+            absolute: m.usFlags & MOUSE_ABSOLUTE != 0,
         })
     }
 }
@@ -164,7 +165,10 @@ struct Session {
     start_qpc: i64,
     auto: bool,
     last_game_tick: u64,
-    clicks: u64,
+    /// rounds fired, held fire counted by the weapon's fire rate
+    rounds: u64,
+    /// when the left button went down, while it is held
+    down_us: Option<u64>,
     moves_since_tick: u64,
     rate: u64,
     started_tick: u64,
@@ -188,6 +192,13 @@ struct App {
     check: Option<Box<MouseCheck>>,
     /// the known game whose window is in front, if any
     game_in_front: Option<GameProfile>,
+    /// a known game that is open behind other windows
+    open_game: String,
+    /// recording was stopped by hand: don't start by itself until the game
+    /// has been away from the front for a while
+    paused: bool,
+    /// last tick with a known game in front
+    front_tick: u64,
     /// windows seen in front lately (for setting up a game in the window)
     recent: Vec<store::RecentWindow>,
     front: (String, String),
@@ -242,7 +253,7 @@ fn start_session(auto: bool) {
     };
     let dir = store::sessions_dir(&a.base);
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("aim-{}.aimrec", now_label(true)));
+    let path = store::new_recording_path(&dir, &now_label(true));
     let mut hdr = BTreeMap::new();
     hdr.insert("app".to_string(), format!("Aim Lens {}", env!("CARGO_PKG_VERSION")));
     hdr.insert("started".to_string(), now_label(false));
@@ -269,23 +280,41 @@ fn start_session(auto: bool) {
     a.device_names.clear();
     if !register_mouse(a.hwnd, true) {
         log("Windows refused to register for mouse input");
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
         message(a.hwnd, "Windows did not allow listening to the mouse. Try starting Aim Lens again.");
         return;
     }
+    a.paused = false;
     log(&format!(
-        "recording started: {} ({}), DPI {}, sens {}, ADS {}",
+        "recording started: {} ({}), DPI {}, sens {}, ADS {}, {} rounds per minute",
         game.name,
         if auto { "game came to the front" } else { "started by hand" },
-        fmt(a.cfg.dpi), fmt(game.sens), fmt(game.ads)
+        fmt(a.cfg.dpi), fmt(game.sens), fmt(game.ads), fmt(game.rpm)
     ));
-    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, clicks: 0, moves_since_tick: 0, rate: 0, started_tick: a.tick });
+    a.session = Some(Session { writer, path, game, start_qpc: qpc(), auto, last_game_tick: a.tick, rounds: 0, down_us: None, moves_since_tick: 0, rate: 0, started_tick: a.tick });
     write_status(true);
+}
+
+/// Stopped with the button or the menu. The game may still be in front, so
+/// auto-record would start again at once if it weren't paused.
+fn stop_by_hand() {
+    let a = app();
+    if a.session.is_some() {
+        a.paused = a.cfg.auto;
+        a.front_tick = a.tick;
+        stop_session();
+    }
 }
 
 fn stop_session() {
     let a = app();
-    let Some(sess) = a.session.take() else { return };
+    let Some(mut sess) = a.session.take() else { return };
     unregister_mouse();
+    if let Some(d) = sess.down_us.take() {
+        let now_us = ((qpc() - sess.start_qpc) as i128 * 1_000_000 / a.qpc_freq as i128).max(0) as u64;
+        sess.rounds += analysis::rounds_in_hold(now_us.saturating_sub(d) as f64 / 1000.0, sess.game.rpm) as u64;
+    }
     let count = sess.writer.count;
     let path = sess.path.clone();
     let _ = sess.writer.finish();
@@ -296,7 +325,7 @@ fn stop_session() {
         write_status(true);
         return;
     }
-    log(&format!("recording stopped after {:.1} min, {} mouse reports, {} shots", mins, count, sess.clicks));
+    log(&format!("recording stopped after {:.1} min, {} mouse reports, about {} rounds", mins, count, sess.rounds));
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let entry = store::SessionEntry { stem, meta: store::load_meta(&path), size: 0, rec: path };
     match store::analyse_session(&a.base, &entry) {
@@ -327,7 +356,10 @@ fn write_status(force: bool) {
     let a = app();
     let game = a.cur_flags & rec::FOCUS != 0;
     let mut st = Status { game_in_front: game, updated_unix: store::unix_now(), ..Default::default() };
+    st.version = env!("CARGO_PKG_VERSION").into();
     st.game = a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default();
+    st.open_game = a.open_game.clone();
+    st.paused = a.paused;
     st.front_title = a.front.0.clone();
     st.front_class = a.front.1.clone();
     st.recent = a.recent.clone();
@@ -337,7 +369,7 @@ fn write_status(force: bool) {
         st.file = sess.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         st.secs = (a.tick - sess.started_tick) / 4;
         st.reports_per_s = sess.rate;
-        st.shots = sess.clicks;
+        st.shots = sess.rounds;
         st.mb = sess.writer.count as f64 * 10.0 / 1e6;
         st.device = a.device_names.first().cloned().unwrap_or_default();
     } else if a.test.is_some() {
@@ -349,36 +381,70 @@ fn write_status(force: bool) {
     } else {
         st.state = "idle".into();
     }
-    let key = format!("{}{}{}{}{}", st.state, st.game_in_front, st.secs, st.game, st.front_title);
-    if force || key != a.last_status || a.tick % 8 == 0 {
+    let key = format!("{}{}{}{}{}{}{}", st.state, st.game_in_front, st.secs, st.game, st.front_title, st.open_game, st.paused);
+    if force || key != a.last_status || a.tick.is_multiple_of(8) {
         a.last_status = key;
         store::write_status(&a.base, &st);
     }
+}
+
+/// The title and class name of a window. Any program can read these; no
+/// access to the program that owns the window is needed.
+fn window_names(h: HWND) -> (String, String) {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), 256) };
+    let mut cb = [0u16; 128];
+    let m = unsafe { GetClassNameW(h, cb.as_mut_ptr(), 128) };
+    (String::from_utf16_lossy(&buf[..n.max(0) as usize]), String::from_utf16_lossy(&cb[..m.max(0) as usize]))
+}
+
+/// A known game that is open but not in front, found the same way as the one
+/// in front: by window title and class name.
+fn find_open_game(cfg: &Config) -> String {
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        if IsWindowVisible(h) != 0 {
+            (*(lp as *mut Vec<HWND>)).push(h);
+        }
+        1
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe { EnumWindows(Some(each), &mut all as *mut Vec<HWND> as LPARAM) };
+    all.into_iter()
+        .find_map(|h| {
+            let (title, class) = window_names(h);
+            cfg.match_window(&title, &class).map(|g| g.name.clone())
+        })
+        .unwrap_or_default()
 }
 
 fn on_timer() {
     let a = app();
     a.tick += 1;
     // settings changed in Studio take effect here
-    if a.tick % 8 == 0 && a.session.is_none() {
+    if a.tick.is_multiple_of(8) && a.session.is_none() {
         a.cfg = Config::load(&a.base);
     }
     // what is in front? (window title and class only, no access to the game process)
     let fg = unsafe { GetForegroundWindow() };
-    let mut title = String::new();
-    let mut class = String::new();
-    if !fg.is_null() {
-        let mut buf = [0u16; 256];
-        let n = unsafe { GetWindowTextW(fg, buf.as_mut_ptr(), 256) };
-        title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-        let mut cb = [0u16; 128];
-        let n = unsafe { GetClassNameW(fg, cb.as_mut_ptr(), 128) };
-        class = String::from_utf16_lossy(&cb[..n.max(0) as usize]);
-    }
+    let (title, class) = if fg.is_null() { Default::default() } else { window_names(fg) };
     a.game_in_front = a.cfg.match_window(&title, &class).cloned();
+    if a.game_in_front.is_some() {
+        a.front_tick = a.tick;
+        a.open_game.clear();
+    } else {
+        if a.paused && a.tick - a.front_tick > 360 {
+            a.paused = false;
+        }
+        // only look around while no game is in front, every 2 seconds
+        if a.tick.is_multiple_of(8) {
+            a.open_game = if a.session.is_none() { find_open_game(&a.cfg) } else { String::new() };
+        }
+    }
     // remember what came to the front, so the window can show why a game was or wasn't recognised
     let short: String = title.chars().take(120).collect();
-    if (short.clone(), class.clone()) != a.front && !short.trim().is_empty() && !short.starts_with("Aim Lens") {
+    // (not the desktop, the taskbar or the Alt+Tab switcher, which come between)
+    let counts = !short.trim().is_empty() && !short.starts_with("Aim Lens") && !games::windows_shell(&class);
+    if counts && (short.clone(), class.clone()) != a.front {
         let rw = store::RecentWindow { title: short.clone(), class: class.clone(), game: a.game_in_front.as_ref().map(|g| g.name.clone()).unwrap_or_default(), ignored: games::never_a_game(&title, &class) };
         a.recent.retain(|w| !(w.title == rw.title && w.class == rw.class));
         if !rw.game.is_empty() {
@@ -388,13 +454,13 @@ fn on_timer() {
         a.recent.truncate(12);
     }
     // the window itself doesn't count: show the last other window
-    if !short.trim().is_empty() && !short.starts_with("Aim Lens") {
+    if counts {
         a.front = (short, class.clone());
     }
     // while recording, "in front" means the game being recorded is in front
     let is_game = match &a.session {
         Some(sess) => {
-            sess.game.titles.trim().is_empty() || (!games::never_a_game(&title, &class) && games::title_matches(&title, &sess.game.titles))
+            sess.game.titles.trim().is_empty() || (!games::never_a_game(&title, &class) && sess.game.matches_title(&title))
         }
         None => a.game_in_front.is_some(),
     };
@@ -407,7 +473,7 @@ fn on_timer() {
         if is_game {
             if let Some(sess) = a.session.as_mut() {
                 sess.last_game_tick = a.tick;
-            } else if a.cfg.auto {
+            } else if a.cfg.auto && !a.paused {
                 start_session(true);
             }
         } else if let Some(sess) = &a.session {
@@ -418,7 +484,7 @@ fn on_timer() {
         }
     }
     if let Some(sess) = a.session.as_mut() {
-        if a.tick % 4 == 0 {
+        if a.tick.is_multiple_of(4) {
             sess.rate = sess.moves_since_tick;
             sess.moves_since_tick = 0;
         }
@@ -440,13 +506,20 @@ fn on_raw(lparam: LPARAM) {
             a.devices.len().saturating_sub(1)
         }
     };
+    let t_us = ((qpc() - sess.start_qpc) as i128 * 1_000_000 / a.qpc_freq as i128).max(0) as u64;
     let mut flags = a.cur_flags;
+    let aiming_now = (flags & rec::FOCUS != 0) && (flags & rec::CURSOR_VISIBLE == 0);
     if r.buttons & RI_LEFT_DOWN != 0 {
         flags |= rec::L_DOWN;
-        sess.clicks += 1;
+        if aiming_now {
+            sess.down_us = Some(t_us);
+        }
     }
     if r.buttons & RI_LEFT_UP != 0 {
         flags |= rec::L_UP;
+        if let Some(d) = sess.down_us.take() {
+            sess.rounds += analysis::rounds_in_hold(t_us.saturating_sub(d) as f64 / 1000.0, sess.game.rpm) as u64;
+        }
     }
     if r.buttons & RI_RIGHT_DOWN != 0 {
         flags |= rec::R_DOWN;
@@ -461,7 +534,6 @@ fn on_raw(lparam: LPARAM) {
     if dx != 0 || dy != 0 {
         sess.moves_since_tick += 1;
     }
-    let t_us = ((qpc() - sess.start_qpc) as i128 * 1_000_000 / a.qpc_freq as i128) as u64;
     let _ = sess.writer.push(&Ev { t_us, dx, dy, flags, dev: idx as u8 });
 }
 
@@ -567,13 +639,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_COMMAND => match wp & 0xFFFF {
             CMD_TOGGLE_REC => {
                 if app().session.is_some() {
-                    stop_session();
+                    stop_by_hand();
                 } else {
                     start_session(false);
                 }
             }
             CMD_START_REC => start_session(false),
-            CMD_STOP_REC => stop_session(),
+            CMD_STOP_REC => stop_by_hand(),
             CMD_AIMTEST => start_test(),
             CMD_CHECK => start_check(),
             CMD_OPEN_STUDIO => open_studio(),
@@ -613,6 +685,7 @@ pub fn run(base: PathBuf, open_window: bool) {
             return;
         }
         let hinst = GetModuleHandleW(null());
+        #[allow(clippy::manual_dangling_ptr)] // Win32 MAKEINTRESOURCEW(1)
         let mut icon = LoadIconW(hinst, 1 as *const u16);
         if icon.is_null() {
             icon = LoadIconW(null_mut(), IDI_APPLICATION);
@@ -625,7 +698,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         let a = Box::new(App {
             hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
             qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, check: None,
-            game_in_front: None, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
+            game_in_front: None, open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
         });
         APP = Box::into_raw(a);
         let cls = wide("AimLensMain");
@@ -740,7 +813,7 @@ fn start_test() {
     log(&format!("aim test started ({}, sens {})", game.name, fmt(game.sens)));
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let mut rng = Rng::new(qpc() as u64);
-    let mut mults = vec![0.85, 1.0, 1.15];
+    let mut mults = [0.85, 1.0, 1.15];
     for i in (1..mults.len()).rev() {
         let j = (rng.next() % (i as u64 + 1)) as usize;
         mults.swap(i, j);
@@ -801,7 +874,7 @@ fn test_raw(lparam: LPARAM) {
         let dpc = t.set.deg_per_count() * round.mult;
         t.yaw += r.dx as f64 * dpc;
         t.pitch = (t.pitch - r.dy as f64 * dpc).clamp(-85.0, 85.0);
-        let t_us = ((now - t.start_qpc) as i128 * 1_000_000 / freq as i128) as u64;
+        let t_us = ((now - t.start_qpc) as i128 * 1_000_000 / freq as i128).max(0) as u64;
         let mut flags = rec::FOCUS;
         if r.buttons & RI_LEFT_DOWN != 0 {
             flags |= rec::L_DOWN;
@@ -846,10 +919,10 @@ fn finish_test_results(t: &mut AimTest) {
         let set = Settings { sens: t.set.sens * r.mult, ..t.set };
         let sm = analysis::analyze(&r.evs, &set);
         let avg = if r.times.is_empty() { 0.0 } else { r.times.iter().sum::<f64>() / r.times.len() as f64 };
-        t.results.push(report::AimTestRow { label: String::new(), mult: r.mult, hits: r.hits, misses: r.misses, avg_ms: avg, over_pct: sm.over_pct });
+        t.results.push(report::AimTestRow { mult: r.mult, hits: r.hits, misses: r.misses, avg_ms: avg, over_pct: sm.over_pct });
     }
     // present in sensitivity order
-    t.results.sort_by(|a, b| a.mult.partial_cmp(&b.mult).unwrap());
+    t.results.sort_by(|a, b| a.mult.total_cmp(&b.mult));
     let mut best = 0;
     for (i, r) in t.results.iter().enumerate() {
         if report::score(r) > report::score(&t.results[best]) {
@@ -868,6 +941,8 @@ fn close_test() {
         ReleaseCapture();
         unregister_mouse();
         DestroyWindow(t.hwnd);
+        DeleteObject(t.font);
+        DeleteObject(t.font_big);
     }
     if t.state == TState::Results && !t.results.is_empty() {
         let hp = a.base.join("aimtest_history.csv");
@@ -906,6 +981,7 @@ fn paint_test(t: &mut AimTest) {
         let mdc = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, t.w, t.h);
         let old_bmp = SelectObject(mdc, bmp);
+        let old_font = SelectObject(mdc, t.font);
         let bg = CreateSolidBrush(0x001A1715);
         let full = RECT { left: 0, top: 0, right: t.w, bottom: t.h };
         FillRect(mdc, &full, bg);
@@ -992,12 +1068,13 @@ fn paint_test(t: &mut AimTest) {
                     let acc = r.hits as f64 * 100.0 / (r.hits + r.misses).max(1) as f64;
                     body += &format!("{}Sensitivity {:.2}:  {:.0}% accuracy,  {:.0} ms per target,  score {:.2}\n", if i == t.best { "Best:  " } else { "" }, t.set.sens * r.mult, acc, r.avg_ms, report::score(r));
                 }
-                body += "\nPress Esc to close. The full results open in your browser.";
+                body += "\nPress Esc to close. The results are saved in Aim Lens, under Aim tests.";
                 panel("Results", &body);
             }
             TState::Playing => {}
         }
         BitBlt(hdc, 0, 0, t.w, t.h, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old_font);
         SelectObject(mdc, old_bmp);
         DeleteObject(bmp);
         DeleteDC(mdc);
@@ -1136,10 +1213,10 @@ fn check_raw(lparam: LPARAM) {
     if r.absolute || (r.dx == 0 && r.dy == 0) {
         return;
     }
-    let t_us = ((qpc() - c.start_qpc) as i128 * 1_000_000 / freq as i128) as u64;
+    let t_us = ((qpc() - c.start_qpc) as i128 * 1_000_000 / freq as i128).max(0) as u64;
     let fast = r.dx.unsigned_abs() + r.dy.unsigned_abs() >= 3;
-    if fast && !c.evs.is_empty() && t_us - c.last_t < 50_000 {
-        c.fast_ms += (t_us - c.last_t) as f64 / 1000.0;
+    if fast && !c.evs.is_empty() && t_us.saturating_sub(c.last_t) < 50_000 {
+        c.fast_ms += t_us.saturating_sub(c.last_t) as f64 / 1000.0;
     }
     c.last_t = t_us;
     let dev = 0u8;
@@ -1151,14 +1228,14 @@ fn check_raw(lparam: LPARAM) {
         let gap_share = sm.hiccups_per_min / (60.0 * hz.max(1.0)) * 100.0;
         store::write_mouse_check(&base, hz, sm.poll_steady_pct, gap_share, sm.glitches, &now_label(false));
         store::log(&base, "recorder", &format!("mouse check: {:.0} Hz, {:.0}% on time, {:.2}% after a long gap, {} sensor jumps", hz, sm.poll_steady_pct, gap_share, sm.glitches));
-        let verdict = if hz <= 125.0 {
-            "Your mouse sends only 125 reports a second. On a 240 Hz screen the crosshair then moves every second frame, which feels juddery. Set the polling rate (report rate) to 1000 Hz in your mouse software, then check again."
+        let verdict = if hz < 400.0 {
+            format!("Your mouse sends only {:.0} reports a second. On a fast screen (240 Hz) the crosshair then can't move smoothly on every frame, which feels juddery. Set the polling rate (report rate) to 1000 Hz in your mouse software, then check again.", hz)
         } else if sm.poll_steady_pct < 85.0 || gap_share > 1.0 {
-            "The reports arrive unevenly. Try another USB port on the back of the PC (not a hub or the front panel), keep a wireless receiver close to the mouse, and if you use 4000 or 8000 Hz, try 1000 or 2000 Hz."
+            "The reports arrive unevenly. Try another USB port on the back of the PC (not a hub or the front panel), keep a wireless receiver close to the mouse, and if you use 4000 or 8000 Hz, try 1000 or 2000 Hz.".to_string()
         } else if sm.glitches >= 3 {
-            "The rate is fine, but the sensor jumped a few times. Clean the sensor and check the mouse pad."
+            "The rate is fine, but the sensor jumped a few times. Clean the sensor and check the mouse pad.".to_string()
         } else {
-            "That's a good, steady signal. Judder isn't coming from the mouse connection."
+            "That's a good, steady signal. Judder isn't coming from the mouse connection.".to_string()
         };
         c.result = Some(format!(
             "About {:.0} reports a second, {:.0}% on time, {:.1}% after a long gap.\n\n{}\n\nEsc or the X closes this window. The result is saved in Aim Lens.",
@@ -1177,6 +1254,7 @@ fn paint_check(c: &mut MouseCheck) {
         let mdc = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
         let ob = SelectObject(mdc, bmp);
+        let old_font = SelectObject(mdc, c.font);
         let bg = CreateSolidBrush(0x00FFFFFF);
         FillRect(mdc, &rc, bg);
         DeleteObject(bg);
@@ -1205,6 +1283,7 @@ fn paint_check(c: &mut MouseCheck) {
             }
         }
         BitBlt(hdc, 0, 0, rc.right, rc.bottom, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old_font);
         SelectObject(mdc, ob);
         DeleteObject(bmp);
         DeleteDC(mdc);
@@ -1218,6 +1297,8 @@ fn close_check() {
     unsafe {
         unregister_mouse();
         DestroyWindow(c.hwnd);
+        DeleteObject(c.font);
+        DeleteObject(c.font_big);
     }
     write_status(true);
 }
