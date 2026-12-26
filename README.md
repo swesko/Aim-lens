@@ -22,13 +22,13 @@ On Windows, unzip both `.exe` files into one folder (for example `Documents\AimL
 - **Tray recorder** (`AimLens.exe`, under 1 MB): about 2 to 4 MB of RAM and next to no CPU. Records only while a game you switched on is in front, and stops 90 seconds after you leave it.
 - **The window** (`AimLensStudio.exe`): close it while you play.
   - **Overview**: the short answer for a session, the key numbers, and a slider that shows what a different sensitivity would do.
-  - **Sessions**: every recording with its game. Rename, add notes, fix settings, filter by game.
+  - **Sessions**: every recording with its game. Rename, add notes, fix settings, filter by game, export everything as CSV for a spreadsheet or Python.
   - **Compare**: up to 6 sessions overlaid, from the same game or different ones.
-  - **Trends**: every session in order, with sensitivity and game changes marked, plus your in-game accuracy and which Aim Lens number moves with it.
+  - **Trends**: every session in order, with sensitivity and game changes marked, plus your in-game accuracy and which Aim Lens number moves with it. Also adds sessions together to show which flicks go wrong: small or wide, left or right, early or late.
   - **Aim test**: real hits and misses at your sensitivity, 15% lower and 15% higher, without telling you which is which.
   - **Calibrate**: a 5-stage blind adaptive sensitivity finder (±35% down to ±5%) that scores accuracy, speed and flick control automatically, plots how it converged, saves history and applies the recommended sensitivity in one click.
   - **Mouse check**: your mouse's real report rate in about 4 seconds.
-  - **Settings**: mouse DPI and a games list with each game's sensitivity, ADS multiplier, fire rate, field of view and window title or program. "Windows seen in front" links a game's window in one click if it isn't recognised.
+  - **Settings**: mouse DPI and a games list with each game's sensitivity, ADS multiplier, fire rate, field of view and window title or program. "Windows seen in front" links a game's window in one click if it isn't recognised. "Same feel as" lists the matching sensitivity for your other games.
 
 | Sessions | Compare |
 |---|---|

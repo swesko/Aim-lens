@@ -22,7 +22,7 @@ pub mod cmd {
 }
 
 /// Bump when the analysis changes, so cached results are rebuilt.
-pub const ANALYSIS_VERSION: u32 = 9;
+pub const ANALYSIS_VERSION: u32 = 10;
 
 // ---------------------------------------------------------------- settings
 
@@ -487,7 +487,143 @@ pub struct SessionData {
     /// share of flicks past the target in 5-minute blocks
     #[serde(deserialize_with = "gaps_as_nan")]
     pub over_by_block: Vec<f32>,
+    /// the judged flicks split by size, direction and part of the session
+    #[serde(default)]
+    pub groups: Vec<FlickGroup>,
     pub findings: Vec<FindingJ>,
+}
+
+/// One slice of a session's judged flicks.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FlickGroup {
+    /// "size", "side" or "time"
+    pub kind: String,
+    pub label: String,
+    pub n: usize,
+    pub over: usize,
+    pub under: usize,
+    pub settle_ms: f64,
+}
+
+/// Fewer flicks than this say nothing about a group.
+pub const GROUP_MIN: usize = 15;
+/// A session shorter than this has no early and late part to compare.
+const THIRDS_MIN_MS: f64 = 15.0 * 60_000.0;
+
+impl FlickGroup {
+    pub fn over_pct(&self) -> f64 {
+        self.over as f64 * 100.0 / self.n.max(1) as f64
+    }
+    pub fn under_pct(&self) -> f64 {
+        self.under as f64 * 100.0 / self.n.max(1) as f64
+    }
+}
+
+fn flick_groups(judged: &[&analysis::Flick]) -> Vec<FlickGroup> {
+    use analysis::{Flick, FlickKind};
+    let group = |kind: &str, label: &str, keep: &dyn Fn(&Flick) -> bool| {
+        let f: Vec<&&Flick> = judged.iter().filter(|f| keep(f)).collect();
+        let mut settle: Vec<f64> = f.iter().map(|f| f.settle_ms).collect();
+        settle.sort_by(f64::total_cmp);
+        FlickGroup {
+            kind: kind.into(),
+            label: label.into(),
+            n: f.len(),
+            over: f.iter().filter(|f| f.kind == FlickKind::Over).count(),
+            under: f.iter().filter(|f| f.kind == FlickKind::Under).count(),
+            settle_ms: settle.get(settle.len() / 2).copied().unwrap_or(0.0),
+        }
+    };
+    let across = |f: &Flick| f.dx_deg.abs() >= f.dy_deg.abs();
+    let mut out = vec![
+        group("size", "Small (4 to 10°)", &|f| f.size_deg < 10.0),
+        group("size", "Medium (10 to 20°)", &|f| (10.0..20.0).contains(&f.size_deg)),
+        group("size", "Wide (20 to 45°)", &|f| f.size_deg >= 20.0),
+        group("side", "To the left", &|f| across(f) && f.dx_deg < 0.0),
+        group("side", "To the right", &|f| across(f) && f.dx_deg >= 0.0),
+        group("side", "Up", &|f| !across(f) && f.dy_deg >= 0.0),
+        group("side", "Down", &|f| !across(f) && f.dy_deg < 0.0),
+    ];
+    if let (Some(a), Some(b)) = (judged.first().map(|f| f.t_start_ms), judged.last().map(|f| f.t_start_ms)) {
+        let third = (b - a) / 3.0;
+        if b - a >= THIRDS_MIN_MS {
+            out.push(group("time", "First third", &|f| f.t_start_ms < a + third));
+            out.push(group("time", "Middle third", &|f| f.t_start_ms >= a + third && f.t_start_ms < b - third));
+            out.push(group("time", "Last third", &|f| f.t_start_ms >= b - third));
+        }
+    }
+    out
+}
+
+/// The same split over several sessions together.
+pub fn pool_groups<'a>(sessions: impl IntoIterator<Item = &'a SessionData>) -> Vec<FlickGroup> {
+    let mut out: Vec<FlickGroup> = Vec::new();
+    for g in sessions.into_iter().flat_map(|d| &d.groups) {
+        match out.iter_mut().find(|o| o.label == g.label) {
+            Some(o) => {
+                // a typical value, weighted by how many flicks each session adds
+                if o.n + g.n > 0 {
+                    o.settle_ms = (o.settle_ms * o.n as f64 + g.settle_ms * g.n as f64) / (o.n + g.n) as f64;
+                }
+                o.n += g.n;
+                o.over += g.over;
+                o.under += g.under;
+            }
+            None => out.push(g.clone()),
+        }
+    }
+    out
+}
+
+/// Plain sentences for the differences between groups that are too big to be
+/// luck. Several pairs are tested at once, so each has to clear a high bar.
+pub fn group_differences(groups: &[FlickGroup]) -> Vec<String> {
+    let find = |l: &str| groups.iter().find(|g| g.label == l && g.n >= GROUP_MIN);
+    let mut out = Vec::new();
+    for (la, lb) in [("To the left", "To the right"), ("Up", "Down"), ("Small (4 to 10°)", "Wide (20 to 45°)"), ("First third", "Last third")] {
+        let (Some(a), Some(b)) = (find(la), find(lb)) else { continue };
+        for (what, ka, kb) in [("go past the target", a.over, b.over), ("stop short", a.under, b.under)] {
+            let (na, nb) = (a.n as f64, b.n as f64);
+            let (pa, pb) = (ka as f64 / na, kb as f64 / nb);
+            let p = (ka + kb) as f64 / (na + nb);
+            let se = (p * (1.0 - p) * (1.0 / na + 1.0 / nb)).sqrt();
+            if se > 0.0 && (pa - pb).abs() >= 0.10 && (pa - pb).abs() / se >= 2.6 {
+                let (hi, ph, lo, pl) = if pa > pb { (la, pa, lb, pb) } else { (lb, pb, la, pa) };
+                out.push(format!("{hi}: {:.0}% of flicks {what}, against {:.0}% for \"{}\".", ph * 100.0, pl * 100.0, lo.to_lowercase()));
+            }
+        }
+    }
+    out
+}
+
+/// Writes every session and calibration to two CSV files for a spreadsheet or
+/// Python, and returns their folder.
+pub fn export_csv(base: &Path) -> std::io::Result<PathBuf> {
+    let dir = base.join("exports");
+    std::fs::create_dir_all(&dir)?;
+    let q = |s: &str| if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
+    let mut s = String::from("\u{feff}started,name,note,game,minutes,aim_minutes,dpi,sens,ads,cm_per_360,flicks,past_pct,short_pct,close_pct,settle_ms,typical_flick_deg,trigger_pulls,rounds,rounds_per_minute_setting,fired_moving_pct,est_miss_pct,in_game_accuracy_pct,hand_wobble_mm,wobble_pct_of_head,file\n");
+    for e in list_sessions(base).iter().rev() {
+        let Some(d) = &e.meta.data else { continue };
+        let mut row: Vec<String> = [&d.started, &e.meta.name, &e.meta.note, &d.game].map(|t| q(t)).to_vec();
+        for (v, digits) in [(d.minutes, 1), (d.aim_minutes, 1), (d.dpi, 0), (d.sens, 3), (d.ads, 2), (d.cm360, 2), (d.flicks_judged as f64, 0), (d.over_pct, 1), (d.under_pct, 1), (d.clean_pct, 1), (d.median_settle_ms, 0), (d.median_flick_deg, 1), (d.shots as f64, 0), (d.rounds as f64, 0), (d.rpm, 0), (d.moving_shot_pct, 1), (d.probable_miss_pct, 1)] {
+            row.push(format!("{v:.digits$}"));
+        }
+        row.push(e.meta.accuracy.map(|a| format!("{a:.1}")).unwrap_or_default());
+        // 0 means there was no slow aim to measure, so leave the cell empty
+        row.push(if d.shake_mm > 0.0 { format!("{:.3}", d.shake_mm) } else { String::new() });
+        row.push(if d.shake_mm > 0.0 { format!("{:.1}", d.shake_head_pct) } else { String::new() });
+        row.push(q(&e.stem));
+        s.push_str(&row.join(","));
+        s.push('\n');
+    }
+    std::fs::write(dir.join("aim-lens-sessions.csv"), s)?;
+    let mut c = String::from("\u{feff}date,game,dpi,start_sens,recommended_sens,recommended_cm_per_360,confidence,applied\n");
+    for r in crate::calibrate::load_history(base) {
+        c.push_str(&format!("{},{},{:.0},{:.3},{:.3},{:.2},{},{}\n", q(&r.date), q(&r.game_name), r.dpi, r.start_sens, r.recommended_sens, r.recommended_cm360, r.confidence.label(), if r.applied { "yes" } else { "no" }));
+    }
+    std::fs::write(dir.join("aim-lens-calibrations.csv"), c)?;
+    Ok(dir)
 }
 
 /// JSON has no NaN: a block with too few flicks is saved as null. Reading it
@@ -756,6 +892,7 @@ pub fn session_data(sm: &Summary, setup: &SessionSetup, started: &str, device: &
         ads_shake_mm: sm.ads_shake_mm,
         ads_shake_deg: sm.ads_shake_deg,
         over_by_block,
+        groups: flick_groups(&judged),
         findings: sm.findings.iter().map(|f| FindingJ { level: level_name(&f.level).into(), title: f.title.clone(), text: f.text.clone() }).collect(),
     }
 }
@@ -845,9 +982,9 @@ pub fn read_mouse_check(base: &Path) -> Option<(f64, f64, String)> {
 }
 
 pub fn write_mouse_check(base: &Path, hz: f64, steady: f64, gap_share: f64, glitches: usize, date: &str) {
-    let _ = std::fs::write(
-        base.join("mousecheck.txt"),
-        format!("hz={:.0}\nsteady={:.1}\ngap_share={:.2}\nglitches={}\ndate={}\n", hz, steady, gap_share, glitches, date),
+    write_atomic(
+        &base.join("mousecheck.txt"),
+        &format!("hz={:.0}\nsteady={:.1}\ngap_share={:.2}\nglitches={}\ndate={}\n", hz, steady, gap_share, glitches, date),
     );
     append_csv(&base.join("mousecheck_history.csv"), &[date.to_string(), format!("{:.0}", hz), format!("{:.1}", steady), format!("{:.2}", gap_share), glitches.to_string()]);
 }
@@ -953,6 +1090,45 @@ mod tests {
         // a game that is switched off isn't recognised by its program either
         let c = Config::parse("game.cod.enabled=0\n");
         assert_eq!(id(&c, "", "cod.exe"), "");
+    }
+
+    #[test]
+    fn groups_say_only_what_is_not_luck() {
+        let g = |label: &str, n, over| FlickGroup { kind: "side".into(), label: label.into(), n, over, under: 0, settle_ms: 100.0 };
+        assert!(group_differences(&[g("To the left", 40, 8), g("To the right", 40, 14)]).is_empty());
+        assert!(group_differences(&[g("To the left", 10, 0), g("To the right", 10, 9)]).is_empty());
+        let pooled = pool_groups(&[
+            SessionData { groups: vec![g("To the left", 10, 1)], ..Default::default() },
+            SessionData { groups: vec![g("To the left", 30, 5), g("Up", 0, 0)], ..Default::default() },
+        ]);
+        assert_eq!((pooled.len(), pooled[0].n, pooled[0].over), (2, 40, 6));
+        let d = group_differences(&[g("To the left", 100, 10), g("To the right", 100, 35)]);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].starts_with("To the right: 35%"), "{}", d[0]);
+    }
+
+    #[test]
+    fn flicks_are_split_by_direction_and_size() {
+        use crate::rec::Ev;
+        // 25 flicks of 15° to the right, then 20 of 30° up, each with a stop
+        let set = Settings::new(800.0, 5.0, 100.0);
+        let (mut evs, mut t) = (Vec::new(), 0u64);
+        for i in 0..45 {
+            let (deg, up) = if i < 25 { (15.0, false) } else { (30.0, true) };
+            let per_ms = (deg / set.deg_per_count() / 100.0) as i16;
+            for _ in 0..100 {
+                t += 1000;
+                evs.push(Ev { t_us: t, dx: if up { 0 } else { per_ms }, dy: if up { -per_ms } else { 0 }, flags: rec::FOCUS, dev: 0 });
+            }
+            t += 700_000;
+        }
+        let sm = analysis::analyze(&evs, &set);
+        let judged: Vec<&analysis::Flick> = sm.flicks.iter().collect();
+        let gs = flick_groups(&judged);
+        let n = |l: &str| gs.iter().find(|g| g.label.starts_with(l)).unwrap().n;
+        assert_eq!((n("To the right"), n("To the left"), n("Up"), n("Down")), (25, 0, 20, 0));
+        assert_eq!((n("Small"), n("Medium"), n("Wide")), (0, 25, 20));
+        assert!(!gs.iter().any(|g| g.kind == "time"), "a one-minute session has no early and late part");
     }
 
     #[test]

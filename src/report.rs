@@ -173,6 +173,7 @@ fn pct(n: u64, total: u64) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, started: &str, device: &str, history: &[Vec<String>], demo: bool) -> String {
     let mut h = String::new();
     h += &format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{CSS}</style></head><body><main>", esc(title));

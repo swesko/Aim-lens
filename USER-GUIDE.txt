@@ -1,4 +1,4 @@
-Aim Lens 2.3.5
+Aim Lens 2.4.0
 ==============
 
 Two files that go in the same folder:
@@ -89,14 +89,17 @@ The window, page by page
 ------------------------
 Overview    the newest session (or any other): the short answer, the numbers that
             matter, charts, and a "Try a different sensitivity" slider that shows
-            what a change would do to crosshair wobble and arm travel.
+            what a change would do to crosshair wobble and arm travel. "Which
+            flicks go wrong" splits them by size, direction and time.
 Sessions    every recording, with its game. Tick sessions to compare them, rename
             them, add a note ("new mouse pad"), fix their game or settings, or
-            delete them. The game box at the top shows one game or all.
+            delete them. The game box at the top shows one game or all. Export
+            saves everything as CSV files for a spreadsheet or Python.
 Compare     up to 6 sessions overlaid: where flicks first stop, time to settle,
             what the crosshair was doing when you fired, the session over time,
             and a side-by-side table with the better value in green.
-Trends      every session in order, with sensitivity and game changes marked.
+Trends      every session in order, with sensitivity and game changes marked,
+            and the flick split over all sessions at your newest sensitivity.
 Aim tests   real hits and misses at your main game's sensitivity, 15% lower and
             15% higher.
 Calibrate   5-stage blind sensitivity finder (±35% down to ±5%) that scores
@@ -104,11 +107,14 @@ Calibrate   5-stage blind sensitivity finder (±35% down to ±5%) that scores
             chart and lets you apply the recommended sensitivity in one click.
             This changes Aim Lens only: set the same value in the game too.
             Run it on 3 different days. One run can be 10 to 15% off by luck.
+            From 2 days on, the page shows their average, and says whether the
+            days agree well enough to switch.
 Mouse       the real report rate of your mouse (Check mouse) and past checks.
 Settings    mouse DPI, the main game, auto-record, "Start Aim Lens with Windows",
             and the games list: for each game a switch, its sensitivity, ADS
             multiplier, field of view and window title. "Add another game" for
-            any shooter that isn't in the list.
+            any shooter that isn't in the list. "Same feel as" lists what to
+            type in your other games to match your main game.
 Log         what the recorder and the window did, with a filter.
 
 Everyday use

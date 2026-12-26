@@ -477,10 +477,57 @@ pub fn save_history(base: &Path, runs: &[CalibrationRun]) {
     }
 }
 
-pub fn append_run(base: &Path, run: CalibrationRun) {
+pub fn append_run(base: &Path, mut run: CalibrationRun) -> CalibrationRun {
     let mut runs = load_history(base);
+    // the id names the report file too, so two runs can't share one
+    let first = run.id.clone();
+    let mut k = 2;
+    while runs.iter().any(|r| r.id == run.id) {
+        run.id = format!("{first}-{k}");
+        k += 1;
+    }
+    let saved = run.clone();
     runs.push(run);
     save_history(base, &runs);
+    saved
+}
+
+/// What the runs of several days say together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Consensus {
+    pub days: usize,
+    /// average over the days, as cm for a full turn (so DPI changes don't matter)
+    pub cm360: f64,
+    /// lowest and highest day
+    pub lo: f64,
+    pub hi: f64,
+}
+
+impl Consensus {
+    /// Enough days, and they agree (each within about 10% of the middle).
+    pub fn solid(&self) -> bool {
+        self.days >= 3 && self.hi / self.lo <= 1.22
+    }
+}
+
+/// Averages a game's runs, one value per day, over the last 5 days with a run.
+/// Runs with low accuracy are left out. None with fewer than 2 days.
+pub fn consensus(runs: &[CalibrationRun], game_id: &str) -> Option<Consensus> {
+    let mut days: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+    for r in runs.iter().filter(|r| r.game_id == game_id && r.confidence != Confidence::Low && r.recommended_cm360 > 0.0) {
+        days.entry(r.date.chars().take(10).collect()).or_default().push(r.recommended_cm360.ln());
+    }
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let per_day: Vec<f64> = days.values().rev().take(5).map(|v| mean(v)).collect();
+    if per_day.len() < 2 {
+        return None;
+    }
+    Some(Consensus {
+        days: per_day.len(),
+        cm360: mean(&per_day).exp(),
+        lo: per_day.iter().cloned().fold(f64::MAX, f64::min).exp(),
+        hi: per_day.iter().cloned().fold(f64::MIN, f64::max).exp(),
+    })
 }
 
 impl CalibrationRun {
@@ -518,6 +565,7 @@ pub fn delete_run(base: &Path, id: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Builds a realistic simulated calibration run (used by Studio `--demo` mode).
 pub fn demo_run(id: &str, date: &str, game_id: &str, game_name: &str, dpi: f64, yaw: f64, start_sens: f64, target_sens: f64, applied: bool) -> CalibrationRun {
     let mut set = Settings::new(dpi, start_sens, 100.0);
@@ -547,12 +595,9 @@ pub fn demo_run(id: &str, date: &str, game_id: &str, game_name: &str, dpi: f64, 
             flicks_judged: 12,
             score: compute_score(hits, misses, avg_ms, over_pct, under_pct, 12),
         };
-        match sess.record_metrics(m, date, id) {
-            RoundAdvance::Finished(mut run) => {
-                run.applied = applied;
-                return run;
-            }
-            _ => {}
+        if let RoundAdvance::Finished(mut run) = sess.record_metrics(m, date, id) {
+            run.applied = applied;
+            return run;
         }
     }
 }
@@ -683,6 +728,47 @@ mod tests {
         delete_run(&dir, "2026-12-26_12-00");
         assert!(load_history(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_days_make_a_consensus() {
+        let run = |date: &str, cm: f64| {
+            let mut r = demo_run("same-id", date, "cod", "Call of Duty", 1600.0, 0.0066, 5.0, 3.35, false);
+            r.confidence = Confidence::Medium;
+            r.recommended_cm360 = cm;
+            r
+        };
+        assert_eq!(consensus(&[run("2026-12-20 10:00", 30.0), run("2026-12-20 11:00", 32.0)], "cod"), None);
+        let mut runs = vec![run("2026-12-20 10:00", 30.0), run("2026-12-21 10:00", 27.0), run("2026-12-22 10:00", 28.5)];
+        let c = consensus(&runs, "cod").unwrap();
+        assert!(c.days == 3 && c.solid() && (c.cm360 - 28.47).abs() < 0.05, "{c:?}");
+        assert_eq!(consensus(&runs, "cs2"), None);
+        runs.push(run("2026-12-23 10:00", 45.0));
+        assert!(!consensus(&runs, "cod").unwrap().solid());
+        // two runs with one id are saved under two
+        let dir = std::env::temp_dir().join(format!("aimlens-ids-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        append_run(&dir, runs[0].clone());
+        assert_eq!(append_run(&dir, runs[1].clone()).id, "same-id-2");
+        delete_run(&dir, "same-id");
+        assert_eq!(load_history(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn works_at_the_edge_of_the_games_range() {
+        for start in [0.05, 0.06, 9.5, 10.0] {
+            let mut s = CalibrationSession::new("x".into(), "X".into(), Settings::new(800.0, start, 100.0), 0.05, 10.0, 7);
+            loop {
+                let (lo, hi) = s.current_pair();
+                assert!((0.05..=10.0).contains(&lo) && (0.05..=10.0).contains(&hi) && lo < hi, "{lo} {hi}");
+                let m = fake_metrics(s.current_round_sens(), start, 800.0, 0.0066);
+                if let RoundAdvance::Finished(r) = s.record_metrics(m, "2026-12-26 12:00", "x") {
+                    assert!((0.05..=10.0).contains(&r.recommended_sens) && r.recommended_cm360.is_finite());
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
