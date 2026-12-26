@@ -72,6 +72,9 @@ pub struct Flick {
     pub t_pend_ms: f64,
     pub t_cend_ms: f64,
     pub size_deg: f64,
+    /// which way it went, in degrees: right and up are positive
+    pub dx_deg: f64,
+    pub dy_deg: f64,
     pub peak_dps: f64,
     /// Where the first stop landed, as % of the flick. Positive = went past
     /// (overshoot), negative = stopped short (undershoot).
@@ -380,6 +383,8 @@ fn find_flicks(b: &Burst) -> Vec<Flick> {
             t_pend_ms: (b.t0_ms + pend as i64) as f64,
             t_cend_ms: (b.t0_ms + cend as i64) as f64,
             size_deg: size,
+            dx_deg: pxv,
+            dy_deg: pyv,
             peak_dps: s[peak],
             landing_pct,
             settle_ms: (cend - pend) as f64,

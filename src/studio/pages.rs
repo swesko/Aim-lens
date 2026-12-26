@@ -411,6 +411,11 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
     });
     ui.add_space(10.0);
 
+    if d.groups.iter().any(|g| g.n >= store::GROUP_MIN) {
+        breakdown(ui, "groups", "The same flicks, split up. A bar shows how many stopped short, landed close or went past.", &d.groups);
+        ui.add_space(10.0);
+    }
+
     // sensitivity trade-off with a live slider
     card(ui, "Try a different sensitivity", "Your hand wobble stays the same in millimetres; what changes is how far it moves the crosshair. Lower sensitivity = steadier crosshair, but more arm for big turns.", |ui| {
         let sens0 = d.sens.max(1e-6);
@@ -465,6 +470,64 @@ fn overview(st: &mut Studio, ui: &mut Ui) {
     }
 }
 
+/// The judged flicks split by size, direction and part of the session.
+fn breakdown(ui: &mut Ui, id: &str, sub: &str, groups: &[store::FlickGroup]) {
+    card(ui, "Which flicks go wrong", sub, |ui| {
+        ui.horizontal(|ui| {
+            for (t, c) in [("stopped short", S1), ("landed close", S3), ("went past", S2)] {
+                legend_chip(ui, t, c);
+                ui.add_space(10.0);
+            }
+        });
+        ui.add_space(4.0);
+        egui::Grid::new(id).spacing(vec2(18.0, 7.0)).show(ui, |ui| {
+            for h in ["", "Flicks", "", "Short", "Past", "Settle"] {
+                ui.label(RichText::new(h).color(INK2).size(12.5));
+            }
+            ui.end_row();
+            let mut kind = "";
+            for g in groups {
+                if !kind.is_empty() && kind != g.kind {
+                    ui.label("");
+                    ui.end_row();
+                }
+                kind = &g.kind;
+                ui.label(&g.label);
+                ui.label(g.n.to_string());
+                if g.n < store::GROUP_MIN {
+                    ui.label(small(format!("too few to say (needs {})", store::GROUP_MIN)));
+                    ui.end_row();
+                    continue;
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(320.0, 14.0), egui::Sense::hover());
+                let clean = g.n - g.over - g.under;
+                let mut x = rect.left();
+                for (k, c) in [(g.under, S1), (clean, S3), (g.over, S2)] {
+                    let w = rect.width() * k as f32 / g.n as f32;
+                    if w > 0.0 {
+                        // a thin gap keeps the parts apart
+                        let part = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2((w - 2.0).max(1.0), rect.height()));
+                        ui.painter().rect_filled(part, CornerRadius::same(2), c);
+                    }
+                    x += w;
+                }
+                ui.label(format!("{:.0}%", g.under_pct()));
+                ui.label(format!("{:.0}%", g.over_pct()));
+                ui.label(format!("{:.0} ms", g.settle_ms));
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        let diffs = store::group_differences(groups);
+        if diffs.is_empty() {
+            ui.label(small("No difference between these groups is big enough to rule out luck."));
+        }
+        for t in diffs {
+            ui.label(RichText::new(t).color(WARN));
+        }
+    });
+}
+
 // ---------------------------------------------------------------- sessions
 
 fn start_edit(st: &mut Studio, e: &SessionEntry) {
@@ -495,6 +558,15 @@ fn sessions(st: &mut Studio, ui: &mut Ui) {
                 let all = st.sessions.clone();
                 st.failed.clear();
                 st.analyse(all);
+            }
+            if ui.button("Export").on_hover_text("Saves all sessions and calibrations as CSV files, for a spreadsheet or Python, and opens their folder").clicked() {
+                match store::export_csv(&st.base) {
+                    Ok(dir) => {
+                        st.toast("Saved to the exports folder.");
+                        open_path(&dir);
+                    }
+                    Err(e) => st.toast(&format!("Couldn't save the export: {e}")),
+                }
             }
             // sessions whose settings differ from their game's current settings
             let cfg = st.cfg.clone();
@@ -977,6 +1049,16 @@ fn trends(st: &mut Studio, ui: &mut Ui) {
     });
     ui.add_space(10.0);
     accuracy_card(ui, &ds, &accs, &xf, &changes);
+
+    // one session often has too few flicks to split: add up the ones that
+    // share the newest session's game and sensitivity
+    let newest = &ds[ds.len() - 1].1;
+    let same: Vec<&SessionData> = ds.iter().map(|(_, d)| d).filter(|d| game_id_of(d) == game_id_of(newest) && (d.cm360 / newest.cm360 - 1.0).abs() < 0.01).collect();
+    let groups = store::pool_groups(same.iter().copied());
+    if same.len() >= 2 && groups.iter().any(|g| g.n >= store::GROUP_MIN) {
+        ui.add_space(10.0);
+        breakdown(ui, "pooled", &format!("{} sessions of {} at sensitivity {} added together.", same.len(), game_of(newest), sens_text(newest.sens)), &groups);
+    }
 }
 
 /// Pearson correlation of two equal-length lists.
@@ -1147,6 +1229,43 @@ fn apply_calibration(st: &mut Studio, run: &CalibrationRun) {
     st.toast(&format!("Aim Lens now uses {} for {}. Set the same value in the game too.", format_sens(sens), name));
 }
 
+/// The average of several days, which is worth more than any single run.
+fn consensus_card(st: &mut Studio, ui: &mut Ui, run: &CalibrationRun, c: &calibrate::Consensus) {
+    let Some(i) = st.cfg.games.iter().position(|g| g.id == run.game_id) else { return };
+    let (name, yaw, now_sens) = (st.cfg.games[i].name.clone(), st.cfg.games[i].yaw, st.cfg.games[i].sens);
+    let sens = calibrate::round_sens(cm_per_360(st.cfg.dpi, 1.0, yaw) / c.cm360);
+    let mut apply = false;
+    card(ui, &format!("{} days together: {}", c.days, name), "One value per day, from the last 5 days with a run. This is more reliable than any single run.", |ui| {
+        ui.columns(3, |k| {
+            kpi(&mut k[0], "Average", &format_sens(sens), &format!("{:.1} cm for a full turn, at {:.0} DPI", c.cm360, st.cfg.dpi), None);
+            kpi(&mut k[1], "Lowest to highest day", &format!("{:.1} to {:.1} cm", c.lo, c.hi), "for a full turn", None);
+            let (word, note, col) = if c.solid() {
+                ("Yes", "good enough to switch to", GOOD)
+            } else if c.days < 3 {
+                ("Not yet", "run it on one more day", WARN)
+            } else {
+                ("No", "too far apart: run it again on another day", WARN)
+            };
+            kpi(&mut k[2], "Do the days agree?", word, note, Some(col));
+        });
+        if c.solid() {
+            ui.add_space(6.0);
+            if (now_sens - sens).abs() < 1e-3 {
+                pill(ui, "Aim Lens uses this average", GOOD);
+            } else if ui.button(format!("Apply {} to {}", format_sens(sens), name)).on_hover_text("Changes the sensitivity in Aim Lens's settings only. Set the same value in the game yourself.").clicked() {
+                apply = true;
+            }
+        }
+    });
+    if apply {
+        st.cfg.games[i].sens = sens;
+        st.cfg.save(&st.base);
+        st.cfg_dirty_at = None;
+        store::log(&st.base, "window", &format!("applied the average of {} calibration days, {} ({:.1} cm/360°), to {}", c.days, format_sens(sens), c.cm360, name));
+        st.toast(&format!("Aim Lens now uses {} for {}. Set the same value in the game too.", format_sens(sens), name));
+    }
+}
+
 fn open_calibration_report(st: &Studio, run: &CalibrationRun) {
     let dir = st.base.join("reports");
     let _ = std::fs::create_dir_all(&dir);
@@ -1255,6 +1374,15 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
         });
     });
     ui.add_space(8.0);
+
+    if (run.dpi - st.cfg.dpi).abs() > 0.5 {
+        ui.label(small(format!("This run was done at {:.0} DPI. Your DPI is {:.0} now, so the value to apply is converted to keep the same feel.", run.dpi, st.cfg.dpi)));
+        ui.add_space(8.0);
+    }
+    if let Some(c) = calibrate::consensus(&st.calibrations, &run.game_id) {
+        consensus_card(st, ui, &run, &c);
+        ui.add_space(10.0);
+    }
 
     // 4 KPI tiles
     let pct = if run.start_sens > 0.0 {
@@ -1453,6 +1581,17 @@ fn mouse(st: &mut Studio, ui: &mut Ui) {
             card(ui, "", "", |ui| ui.label("No mouse check yet. Click Check mouse and move the mouse in big, fast circles until the bar fills."));
         }
     }
+    if let Some(on) = st.pointer_precision {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            pill(ui, if on { "Enhance pointer precision: on" } else { "Enhance pointer precision: off" }, if on { WARN } else { GOOD });
+            ui.label(small(if on {
+                "Windows speeds the pointer up when you move fast. Most shooters ignore this, but a game that doesn't will feel uneven. Turn it off in Windows' mouse settings, under pointer options."
+            } else {
+                "Windows doesn't change your mouse speed."
+            }));
+        });
+    }
     let rows = &st.mousecheck_history;
     if !rows.is_empty() {
         ui.add_space(10.0);
@@ -1647,6 +1786,8 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
             changed = true;
         }
     });
+    ui.add_space(10.0);
+    match_feel(st, ui);
     if let Some(id) = delete {
         st.cfg.games.retain(|g| g.id != id);
         if st.cfg.main == id {
@@ -1658,6 +1799,58 @@ fn settings(st: &mut Studio, ui: &mut Ui) {
     if changed {
         st.cfg_dirty_at = Some(now());
     }
+}
+
+/// The sensitivity in every other game that turns the view as far as the main
+/// game does for the same mouse movement.
+fn match_feel(st: &mut Studio, ui: &mut Ui) {
+    let main = st.cfg.main_game().clone();
+    let dpi = st.cfg.dpi;
+    let cm = main.cm360(dpi);
+    if !cm.is_finite() || cm <= 0.0 {
+        return;
+    }
+    // name, sensitivity set now, matching sensitivity, is it in the game's range
+    let rows: Vec<(String, f64, f64, bool)> = st
+        .cfg
+        .games
+        .iter()
+        .filter(|g| g.enabled && g.id != main.id && g.yaw > 0.0)
+        .map(|g| {
+            let s = calibrate::round_sens(cm_per_360(dpi, 1.0, g.yaw) / cm);
+            let (lo, hi) = g.sens_range();
+            (g.name.clone(), g.sens, s, s >= lo && s <= hi)
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    card(ui, &format!("Same feel as {}", main.name), &format!("What to type in each game so a full turn takes the same {cm:.1} cm of mouse movement. Nothing is changed here."), |ui| {
+        egui::Grid::new("feel").striped(true).spacing(vec2(26.0, 6.0)).show(ui, |ui| {
+            for h in ["Game", "To match", "Set in Aim Lens now"] {
+                ui.label(RichText::new(h).color(INK2).size(12.5));
+            }
+            ui.end_row();
+            for (name, now_s, s, fits) in &rows {
+                ui.label(name);
+                if *fits {
+                    ui.label(RichText::new(format_sens(*s)).strong());
+                } else {
+                    ui.label(RichText::new(format!("{} (outside the game's range)", format_sens(*s))).color(WARN));
+                }
+                ui.label(RichText::new(format_sens(*now_s)).color(INK2));
+                ui.end_row();
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Copy the list").clicked() {
+                let text: Vec<String> = std::iter::once(format!("{}: {}", main.name, format_sens(main.sens))).chain(rows.iter().map(|r| format!("{}: {}", r.0, format_sens(r.2)))).collect();
+                ui.ctx().copy_text(text.join("\n"));
+            }
+            ui.label(small("This is for normal aim. Aiming down sights and each game's field of view can still feel different."));
+        });
+    });
 }
 
 /// The windows the recorder saw in front lately, with whether each was

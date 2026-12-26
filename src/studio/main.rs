@@ -58,6 +58,8 @@ pub struct Studio {
     pub last_poll: f64,
     /// a recorder is running, but it doesn't report to this folder
     pub other_copy: bool,
+    /// Windows' mouse acceleration, None when unknown
+    pub pointer_precision: Option<bool>,
     pub opened_at: f64,
     /// recordings that couldn't be read, with the reason
     pub failed: BTreeMap<String, String>,
@@ -105,6 +107,7 @@ impl Studio {
             status: None,
             last_poll: 0.0,
             other_copy: false,
+            pointer_precision: recorder::pointer_precision(),
             opened_at: now(),
             failed: BTreeMap::new(),
             kde: std::collections::HashMap::new(),
@@ -440,6 +443,8 @@ fn make_demo_home() -> PathBuf {
             &home,
             &[
                 calibrate::demo_run("2026-12-21_19-10", "2026-12-21 19:10", "cod", "Call of Duty", 1600.0, 0.0066, 5.0, 3.35, true),
+                calibrate::demo_run("2026-12-22_19-30", "2026-12-22 19:30", "cod", "Call of Duty", 1600.0, 0.0066, 3.4, 3.1, false),
+                calibrate::demo_run("2026-12-23_19-05", "2026-12-23 19:05", "cod", "Call of Duty", 1600.0, 0.0066, 3.1, 3.2, false),
                 calibrate::demo_run("2026-12-23_20-45", "2026-12-23 20:45", "valorant", "Valorant", 1600.0, 0.07, 0.30, 0.22, false),
             ],
         );
@@ -453,7 +458,7 @@ mod recorder {
     use std::path::Path;
 
     #[cfg(windows)]
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_COMMAND};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SystemParametersInfoW, SPI_GETMOUSE, WM_COMMAND};
 
     #[cfg(windows)]
     fn wide(s: &str) -> Vec<u16> {
@@ -547,6 +552,19 @@ mod recorder {
         let val = wide("AimLens");
         let mut size = 0u32;
         unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) == 0 }
+    }
+
+    /// Is Windows' "Enhance pointer precision" (mouse acceleration) on?
+    #[cfg(windows)]
+    pub fn pointer_precision() -> Option<bool> {
+        let mut v = [0i32; 3];
+        let ok = unsafe { SystemParametersInfoW(SPI_GETMOUSE, 0, v.as_mut_ptr() as *mut _, 0) };
+        (ok != 0).then_some(v[2] != 0)
+    }
+
+    #[cfg(not(windows))]
+    pub fn pointer_precision() -> Option<bool> {
+        None
     }
 
     #[cfg(not(windows))]

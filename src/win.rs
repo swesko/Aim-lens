@@ -468,6 +468,23 @@ fn program_names() -> std::collections::HashMap<u32, String> {
     m
 }
 
+/// Left, top, width and height of the monitor with the window in front, so the
+/// aim test opens where you are looking and not always on the main monitor.
+fn screen_in_use() -> (i32, i32, i32, i32) {
+    unsafe {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let m = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        if GetMonitorInfoW(m, &mut mi) != 0 {
+            let r = mi.rcMonitor;
+            if r.right > r.left && r.bottom > r.top {
+                return (r.left, r.top, r.right - r.left, r.bottom - r.top);
+            }
+        }
+        (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    }
+}
+
 fn window_pid(h: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, &mut pid) };
@@ -892,6 +909,9 @@ struct Round {
 struct AimTest {
     hwnd: HWND,
     game: String,
+    /// top left corner of the monitor it is on
+    ox: i32,
+    oy: i32,
     w: i32,
     h: i32,
     ppd: f64,
@@ -944,7 +964,7 @@ fn start_test() {
     a.cfg = cfg.clone();
     let game = cfg.main_game().clone();
     log(&format!("aim test started ({}, sens {})", game.name, fmt(game.sens)));
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (ox, oy, w, h) = screen_in_use();
     let mut rng = Rng::new(qpc() as u64);
     let mut mults = [0.85, 1.0, 1.15];
     for i in (1..mults.len()).rev() {
@@ -953,7 +973,7 @@ fn start_test() {
     }
     let rounds = mults.iter().map(|&m| Round { mult: m, hits: 0, misses: 0, times: Vec::new(), evs: Vec::new() }).collect();
     let t = Box::new(AimTest {
-        hwnd: null_mut(), w, h, ppd: w as f64 / game.fov.clamp(40.0, 150.0), set: game.settings(cfg.dpi), game: game.name.clone(), state: TState::Intro, rounds, cur: 0,
+        hwnd: null_mut(), ox, oy, w, h, ppd: w as f64 / game.fov.clamp(40.0, 150.0), set: game.settings(cfg.dpi), game: game.name.clone(), state: TState::Intro, rounds, cur: 0,
         yaw: 0.0, pitch: 0.0, target: (0.0, 0.0), spawn_qpc: 0, start_qpc: qpc(), n_target: 0, rng, last_paint: 0,
         font: make_font(13.0, false, a.scale), font_big: make_font(24.0, true, a.scale), results: Vec::new(), best: 0, flash: 0, away_qpc: None,
     });
@@ -961,11 +981,11 @@ fn start_test() {
     let cls = wide("AimLensTest");
     let title = wide("Aim Lens - aim test");
     unsafe {
-        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_VISIBLE, 0, 0, w, h, null_mut(), null_mut(), a.hinst, null());
+        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_VISIBLE, ox, oy, w, h, null_mut(), null_mut(), a.hinst, null());
         a.test.as_mut().unwrap().hwnd = hw;
         SetForegroundWindow(hw);
         register_mouse(hw, false);
-        let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+        let rc = RECT { left: ox, top: oy, right: ox + w, bottom: oy + h };
         ClipCursor(&rc);
         while ShowCursor(0) >= 0 {}
         SetCapture(hw);
@@ -1001,7 +1021,7 @@ fn test_raw(lparam: LPARAM) {
     }
     let now = qpc();
     // keep the hidden pointer in the middle so it never sits on a screen edge
-    unsafe { SetCursorPos(t.w / 2, t.h / 2) };
+    unsafe { SetCursorPos(t.ox + t.w / 2, t.oy + t.h / 2) };
     if t.state == TState::Playing {
         let round = &mut t.rounds[t.cur];
         let dpc = t.set.deg_per_count() * round.mult;
@@ -1271,9 +1291,12 @@ unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if (wp & 0xFFFF) != 0 {
                 if let Some(t) = app().test.as_mut() {
                     if let Some(at) = t.away_qpc.take() {
-                        t.spawn_qpc += qpc() - at;
+                        let away = qpc() - at;
+                        t.spawn_qpc += away;
+                        t.start_qpc += away;
                     }
-                    let rc = RECT { left: 0, top: 0, right: t.w, bottom: t.h };
+                    SetCapture(hwnd);
+                    let rc = RECT { left: t.ox, top: t.oy, right: t.ox + t.w, bottom: t.oy + t.h };
                     ClipCursor(&rc);
                 }
             } else {
@@ -1338,10 +1361,10 @@ fn start_check() {
     a.check = Some(c);
     let cls = wide("AimLensCheck");
     let title = wide("Aim Lens - check mouse");
-    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (ox, oy, sw, sh) = screen_in_use();
     let (w, h) = (s(680.0), s(380.0));
     unsafe {
-        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, (sw - w) / 2, (sh - h) / 2, w, h, null_mut(), null_mut(), a.hinst, null());
+        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, ox + (sw - w) / 2, oy + (sh - h) / 2, w, h, null_mut(), null_mut(), a.hinst, null());
         a.check.as_mut().unwrap().hwnd = hw;
         SetForegroundWindow(hw);
         register_mouse(hw, false);
@@ -1496,6 +1519,9 @@ enum CalState {
 
 struct CalibrationWindow {
     hwnd: HWND,
+    /// top left corner of the monitor it is on
+    ox: i32,
+    oy: i32,
     w: i32,
     h: i32,
     ppd: f64,
@@ -1554,12 +1580,14 @@ fn start_calibrate() {
     let set = game.settings(cfg.dpi);
     let (smin, smax) = game.sens_range();
     log(&format!("sensitivity calibration started ({}, starting sens {})", game.name, fmt(game.sens)));
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (ox, oy, w, h) = screen_in_use();
     let now = qpc();
     let seed = (now as u64) ^ 0xA1E1_CAFE_1234_5678;
     let session = CalibrationSession::new(game.id.clone(), game.name.clone(), set, smin, smax, seed);
     let cal = Box::new(CalibrationWindow {
         hwnd: null_mut(),
+        ox,
+        oy,
         w,
         h,
         ppd: w as f64 / game.fov.clamp(40.0, 150.0),
@@ -1590,11 +1618,11 @@ fn start_calibrate() {
     let cls = wide("AimLensCalibrate");
     let title = wide("Aim Lens - sensitivity calibration");
     unsafe {
-        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_VISIBLE, 0, 0, w, h, null_mut(), null_mut(), a.hinst, null());
+        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_VISIBLE, ox, oy, w, h, null_mut(), null_mut(), a.hinst, null());
         a.calibrate.as_mut().unwrap().hwnd = hw;
         SetForegroundWindow(hw);
         register_mouse(hw, false);
-        let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+        let rc = RECT { left: ox, top: oy, right: ox + w, bottom: oy + h };
         ClipCursor(&rc);
         while ShowCursor(0) >= 0 {}
         SetCapture(hw);
@@ -1642,13 +1670,13 @@ fn cal_raw(lparam: LPARAM) {
         return;
     }
     let now = qpc();
-    unsafe { SetCursorPos(c.w / 2, c.h / 2) };
+    unsafe { SetCursorPos(c.ox + c.w / 2, c.oy + c.h / 2) };
     if c.state == CalState::Playing {
         let sens = c.session.current_round_sens();
         let dpc = (sens * c.session.base_set.yaw).max(1e-6);
         c.yaw += r.dx as f64 * dpc;
         c.pitch = (c.pitch - r.dy as f64 * dpc).clamp(-85.0, 85.0);
-        let t_us = ((now - c.round_start_qpc) as i128 * 1_000_000 / freq as i128) as u64;
+        let t_us = ((now - c.round_start_qpc) as i128 * 1_000_000 / freq as i128).max(0) as u64;
         let mut flags = rec::FOCUS;
         if r.buttons & RI_LEFT_DOWN != 0 {
             flags |= rec::L_DOWN;
@@ -1726,7 +1754,7 @@ fn close_calibrate(show: bool) {
         DeleteObject(c.font_big);
     }
     if let Some(run) = c.finished {
-        calibrate::append_run(&a.base, run.clone());
+        let run = calibrate::append_run(&a.base, run);
         let html = report::calibration_html(&run);
         let dir = a.base.join("reports");
         let _ = std::fs::create_dir_all(&dir);
@@ -1953,9 +1981,12 @@ unsafe extern "system" fn calibrate_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             if (wp & 0xFFFF) != 0 {
                 if let Some(c) = app().calibrate.as_mut() {
                     if let Some(at) = c.away_qpc.take() {
-                        c.spawn_qpc += qpc() - at;
+                        let away = qpc() - at;
+                        c.spawn_qpc += away;
+                        c.round_start_qpc += away;
                     }
-                    let rc = RECT { left: 0, top: 0, right: c.w, bottom: c.h };
+                    SetCapture(hwnd);
+                    let rc = RECT { left: c.ox, top: c.oy, right: c.ox + c.w, bottom: c.oy + c.h };
                     ClipCursor(&rc);
                 }
             } else {
