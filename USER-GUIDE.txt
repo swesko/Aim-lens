@@ -1,7 +1,13 @@
-Aim Lens 2.4.0
+Aim Lens 2.5.0
 ==============
 
-Two files that go in the same folder:
+To install or update: double-click AimLens-Setup.exe. It finds the folder Aim
+Lens is already in, closes Aim Lens, and puts the new version in that folder.
+Your sessions and settings stay. If you have older Aim Lens folders with other
+sessions, it offers to copy those too, so everything is in one place. The old
+folders stay as they are; you can delete them once you have checked.
+
+Two programs, in the same folder:
 
   AimLens.exe        the recorder (0.8 MB). Lives in the tray, listens to the
                      mouse only while a game is in front. About 2-4 MB of RAM
@@ -23,8 +29,6 @@ What's new in 2.3.1
   older sessions; side-to-side wobble while spraying uses the ADS multiplier;
   a setting changed right before closing the window is saved; two recordings in
   the same minute no longer overwrite each other.
-To update: right-click the Aim Lens icon in the tray, choose Quit, replace both
-.exe files, then open AimLensStudio.exe.
 
 What's new in 2.3
 -----------------
@@ -71,15 +75,11 @@ What's new in 2.1
 
 Upgrading from 1.x or 2.0
 -------------------------
-1. Right-click the old Aim Lens icon in the tray (bottom right, next to the clock;
-   you may need the small arrow) and choose Quit.
-2. Put both new files in your Aim Lens folder (Documents\claude\aimlens), replacing
-   the old ones. Your sessions, reports and settings stay. Your old sensitivity
-   and ADS multiplier become the Call of Duty settings.
-3. Double-click AimLensStudio.exe. It starts the recorder for you.
-4. Go to Settings: check the Mouse DPI, then under Games switch off the games you
+1. Double-click AimLens-Setup.exe. Your sessions, reports and settings stay. Your
+   old sensitivity and ADS multiplier become the Call of Duty settings.
+2. Go to Settings: check the Mouse DPI, then under Games switch off the games you
    don't play and click "Set up" on the ones you do to enter their sensitivity.
-5. Click Check mouse once and move the mouse in big, fast circles for about
+3. Click Check mouse once and move the mouse in big, fast circles for about
    4 seconds, if you haven't yet.
 
 Windows may say "Windows protected your PC" the first time for each file: click
