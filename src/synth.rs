@@ -146,7 +146,7 @@ pub fn session(p: &Profile, set: &Settings, secs: f64, seed: u64) -> Vec<Ev> {
             t += r.range(100.0, 400.0);
         }
     }
-    moves.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
+    moves.sort_by(|a, b| a.t0.total_cmp(&b.t0));
     if std::env::var("SYNTH_DEBUG").is_ok() {
         for m in moves.iter().take(14) {
             let d = ((m.to.0 - m.from.0).powi(2) + (m.to.1 - m.from.1).powi(2)).sqrt();

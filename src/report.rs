@@ -1,10 +1,9 @@
 //! Builds the HTML report: one self-contained file with inline SVG charts,
 //! no scripts, no internet. Opens in any browser.
 
-use crate::analysis::{ClickCtx, Level, Settings, Summary, HEAD_30M_DEG};
+use crate::analysis::{Level, Settings, Summary, HEAD_30M_DEG};
 
 pub struct AimTestRow {
-    pub label: String,
     pub mult: f64,
     pub hits: u32,
     pub misses: u32,
@@ -39,6 +38,9 @@ fn esc(s: &str) -> String {
 
 /// Vertical bars. `colors` are CSS variable names, one per bar.
 fn bars(labels: &[&str], values: &[f64], colors: &[&str], unit: &str, tips: &[String]) -> String {
+    if values.is_empty() || labels.len() < values.len() || tips.len() < values.len() || colors.is_empty() {
+        return String::new();
+    }
     let w = 900.0;
     let h = 260.0;
     let (l, r, t, b) = (40.0, 10.0, 22.0, 46.0);
@@ -81,6 +83,9 @@ fn bars(labels: &[&str], values: &[f64], colors: &[&str], unit: &str, tips: &[St
 
 /// One-series line chart over x, with a marked point and a dashed reference line.
 fn line(xs: &[f64], ys: &[f64], x_fmt: &dyn Fn(f64) -> String, y_unit: &str, mark_x: f64, ref_y: Option<(f64, &str)>, tip: &dyn Fn(f64, f64) -> String) -> String {
+    if xs.len() < 2 || ys.len() < xs.len() {
+        return String::new();
+    }
     let w = 440.0;
     let h = 240.0;
     let (l, r, t, b) = (46.0, 14.0, 16.0, 34.0);
@@ -90,7 +95,11 @@ fn line(xs: &[f64], ys: &[f64], x_fmt: &dyn Fn(f64) -> String, y_unit: &str, mar
     }
     let ymax = nice(ymax * 1.05 / 4.0) * 4.0;
     let (x0, x1) = (xs[0], *xs.last().unwrap());
-    let px = |x: f64| l + (x - x0) / (x1 - x0) * (w - l - r);
+    let span = x1 - x0;
+    if !span.is_finite() || span.abs() < 1e-12 {
+        return String::new();
+    }
+    let px = |x: f64| l + (x - x0) / span * (w - l - r);
     let py = |y: f64| h - b - y / ymax * (h - t - b);
     let mut s = format!(r#"<svg viewBox="0 0 {w} {h}" role="img">"#);
     for k in 0..=4 {
@@ -262,7 +271,6 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
         if set.rpm > 0.0 { format!("about {} rounds in all at {:.0} rounds a minute", sm.rounds, set.rpm) } else { "counted as one round each because no fire rate is set".to_string() },
         sm.reaim_pct, sm.spray_side_dps, sm.probable_miss_pct
     );
-    let _ = ClickCtx::Settled;
     h += "</div>";
 
     // signal
@@ -288,26 +296,42 @@ pub fn session_html(sm: &Summary, set: &Settings, game: &str, title: &str, start
     }
 
     // over-the-session blocks
-    if sm.duration_s > 900.0 && !sm.flicks.is_empty() {
-        let t0 = sm.flicks[0].t_start_ms;
-        let block = 300_000.0;
-        let nb = ((sm.flicks.last().unwrap().t_start_ms - t0) / block).floor() as usize + 1;
-        let mut tot = vec![0u32; nb];
-        let mut over = vec![0u32; nb];
+    if sm.duration_s > 900.0 {
         // the same flicks as every other number on the page
-        for f in sm.flicks.iter().filter(|f| f.kind != crate::analysis::FlickKind::Unclear && f.size_deg <= 45.0 && (!sm.flick_basis_shots || f.aimed)) {
-            let k = ((f.t_start_ms - t0) / block) as usize;
-            tot[k] += 1;
-            if f.kind == crate::analysis::FlickKind::Over {
-                over[k] += 1;
+        let judged: Vec<&crate::analysis::Flick> = sm
+            .flicks
+            .iter()
+            .filter(|f| f.kind != crate::analysis::FlickKind::Unclear && f.size_deg <= 45.0 && (!sm.flick_basis_shots || f.aimed))
+            .collect();
+        if let Some(first) = judged.first() {
+            let t0 = first.t_start_ms;
+            let block = 300_000.0;
+            let mut tot: Vec<u32> = Vec::new();
+            let mut over: Vec<u32> = Vec::new();
+            for f in &judged {
+                if f.t_start_ms < t0 {
+                    continue;
+                }
+                let k = ((f.t_start_ms - t0) / block) as usize;
+                if k >= 288 {
+                    continue; // cap at 24 hours to prevent huge allocations on corrupt timestamps
+                }
+                if tot.len() <= k {
+                    tot.resize(k + 1, 0);
+                    over.resize(k + 1, 0);
+                }
+                tot[k] += 1;
+                if f.kind == crate::analysis::FlickKind::Over {
+                    over[k] += 1;
+                }
             }
-        }
-        let xs: Vec<f64> = (0..nb).filter(|&k| tot[k] >= 10).map(|k| (k as f64 + 0.5) * 5.0).collect();
-        let ys: Vec<f64> = (0..nb).filter(|&k| tot[k] >= 10).map(|k| over[k] as f64 * 100.0 / tot[k] as f64).collect();
-        if xs.len() >= 3 {
-            h += "<h2>Over the session</h2><div class=\"card\"><p class=\"explain\">Share of flicks that went past the target, in 5-minute blocks. A rise near the end usually means tiredness rather than settings.</p>";
-            h += &line(&xs, &ys, &|x| format!("{:.0} min", x), "%", -1.0, None, &|x, y| format!("Around minute {:.0}: {:.0}% of flicks went past", x, y));
-            h += "</div>";
+            let xs: Vec<f64> = (0..tot.len()).filter(|&k| tot[k] >= 8).map(|k| (k as f64 + 0.5) * 5.0).collect();
+            let ys: Vec<f64> = (0..tot.len()).filter(|&k| tot[k] >= 8).map(|k| over[k] as f64 * 100.0 / tot[k] as f64).collect();
+            if xs.len() >= 2 {
+                h += "<h2>Over the session</h2><div class=\"card\"><p class=\"explain\">Share of flicks that went past the target, in 5-minute blocks. A rise near the end usually means tiredness rather than settings.</p>";
+                h += &line(&xs, &ys, &|x| format!("{:.0} min", x), "%", -1.0, None, &|x, y| format!("Around minute {:.0}: {:.0}% of flicks went past", x, y));
+                h += "</div>";
+            }
         }
     }
 
@@ -339,9 +363,9 @@ pub fn history_row(sm: &Summary, set: &Settings, date: &str) -> Vec<String> {
         format!("{:.2}", set.sens),
         format!("{:.0}%", sm.over_pct),
         format!("{:.0}%", sm.under_pct),
-        format!("{:.2}°", sm.shake_deg),
+        format!("{:.2} mm", sm.shake_mm),
         format!("{:.0}%", sm.moving_shot_pct),
-        format!("{:.0}%", sm.poll_steady_pct),
+        if sm.signal_throttled { "see mouse check".to_string() } else { format!("{:.0}%", sm.poll_steady_pct) },
     ]
 }
 
@@ -350,6 +374,11 @@ pub fn aimtest_html(rows: &[AimTestRow], set: &Settings, game: &str, started: &s
     h += &format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Aim test</title><style>{CSS}</style></head><body><main>");
     h += "<h1>Aim test results</h1>";
     h += &format!("<p class=\"sub\">{} · {} · your sensitivity {:.2} at {:.0} DPI · three rounds, the sensitivity changed each round without telling you which</p>", esc(started), esc(game), set.sens, set.dpi);
+    if rows.is_empty() {
+        h += "<div class=\"card\"><p>No rounds were completed.</p></div></main></body></html>";
+        return h;
+    }
+    let best = best.min(rows.len() - 1);
     let b = &rows[best];
     let verdict = if (b.mult - 1.0).abs() < 0.01 {
         "Your current sensitivity scored best. Nothing to change based on this test.".to_string()
@@ -404,4 +433,26 @@ pub fn score(r: &AimTestRow) -> f64 {
         return 0.0;
     }
     acc * 1000.0 / r.avg_ms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_inputs_do_not_panic() {
+        let set = Settings::new(800.0, 6.0, 100.0);
+        let sm = Summary::default();
+        let html = session_html(&sm, &set, "Call of Duty", "Empty", "", "", &[], false);
+        assert!(html.contains("<!doctype html>"));
+        assert!(!html.contains("NaN"));
+        let at_empty = aimtest_html(&[], &set, "Call of Duty", "", 0, &[]);
+        assert!(at_empty.contains("No rounds were completed"));
+        let rows = [AimTestRow { mult: 1.0, hits: 10, misses: 2, avg_ms: 400.0, over_pct: 15.0 }];
+        let at_oob = aimtest_html(&rows, &set, "Call of Duty", "", 99, &[]);
+        assert!(at_oob.contains("Aim test results"));
+        assert!(line(&[1.0], &[2.0], &|x| format!("{x}"), "%", 1.0, None, &|_, _| String::new()).is_empty());
+        assert!(line(&[1.0, 1.0], &[2.0, 3.0], &|x| format!("{x}"), "%", 1.0, None, &|_, _| String::new()).is_empty());
+        assert!(bars(&[], &[], &[], "%", &[]).is_empty());
+    }
 }
