@@ -1,0 +1,664 @@
+//! Guided sensitivity calibration: 5-stage blind adaptive narrowing (PSA-style).
+//! Each stage tests one lower and one higher sensitivity around the current
+//! center in randomised order, scores both objectively from accuracy, speed and
+//! flick control (overshoot/undershoot), and narrows the bracket toward the
+//! better setting.
+
+use crate::analysis::{self, Settings};
+use crate::games;
+use crate::rec::Ev;
+use crate::synth::Rng;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+pub const STAGES: usize = 5;
+pub const TARGETS_PER_ROUND: u32 = 16;
+pub const TARGET_RADIUS_DEG: f64 = 1.2;
+/// Relative bracket half-width per stage (±35% down to ±5%).
+pub const SPREADS: [f64; STAGES] = [0.35, 0.24, 0.16, 0.10, 0.05];
+/// Score difference smaller than 2.5% counts as a tie so noise does not pull
+/// the center away when the player is already on their ideal sensitivity.
+pub const TIE_MARGIN: f64 = 0.025;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StageWinner {
+    Low,
+    High,
+    Tie,
+}
+
+impl StageWinner {
+    pub fn label(self) -> &'static str {
+        match self {
+            StageWinner::Low => "Lower",
+            StageWinner::High => "Higher",
+            StageWinner::Tie => "Tie (kept center)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl Confidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Confidence::High => "High",
+            Confidence::Medium => "Medium",
+            Confidence::Low => "Low",
+        }
+    }
+    pub fn level_str(self) -> &'static str {
+        match self {
+            Confidence::High => "good",
+            Confidence::Medium => "watch",
+            Confidence::Low => "problem",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoundMetrics {
+    pub sens: f64,
+    pub cm360: f64,
+    pub hits: u32,
+    pub misses: u32,
+    pub accuracy_pct: f64,
+    pub avg_ms: f64,
+    pub over_pct: f64,
+    pub under_pct: f64,
+    pub settle_ms: f64,
+    pub flicks_judged: usize,
+    pub score: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CalibrationStage {
+    /// 1-indexed stage number (1..=5).
+    pub stage: usize,
+    pub center_sens: f64,
+    /// Half-width in percent (35, 24, 16, 10, 5).
+    pub spread_pct: f64,
+    pub low: RoundMetrics,
+    pub high: RoundMetrics,
+    pub winner: StageWinner,
+    pub next_center_sens: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CalibrationRun {
+    pub id: String,
+    pub date: String,
+    pub game_id: String,
+    pub game_name: String,
+    pub dpi: f64,
+    pub fov: f64,
+    pub yaw: f64,
+    pub start_sens: f64,
+    pub start_cm360: f64,
+    pub recommended_sens: f64,
+    pub recommended_cm360: f64,
+    pub confidence: Confidence,
+    pub verdict: String,
+    #[serde(default)]
+    pub applied: bool,
+    pub stages: Vec<CalibrationStage>,
+}
+
+/// Composite calibration score for one round.
+/// Combines effective hits per second (accuracy / time) with a flick-control
+/// factor derived from overshoot and undershoot rates when enough flicks were
+/// detected.
+pub fn compute_score(hits: u32, misses: u32, avg_ms: f64, over_pct: f64, under_pct: f64, flicks_judged: usize) -> f64 {
+    if hits == 0 || avg_ms <= 0.0 || !avg_ms.is_finite() {
+        return 0.0;
+    }
+    let shots = (hits + misses).max(1) as f64;
+    let acc = hits as f64 / shots;
+    let hps = acc * 1000.0 / avg_ms;
+    let control = if flicks_judged >= 3 {
+        (1.0 - (over_pct / 100.0) * 0.22 - (under_pct / 100.0) * 0.12).clamp(0.70, 1.0)
+    } else {
+        1.0
+    };
+    hps * control
+}
+
+/// Evaluates one completed blind round from its hit/miss counts, target times
+/// and raw mouse events.
+pub fn evaluate_round(sens: f64, base_set: &Settings, hits: u32, misses: u32, times_ms: &[f64], evs: &[Ev]) -> RoundMetrics {
+    let set = Settings { sens, ..*base_set };
+    let sm = analysis::analyze(evs, &set);
+    let avg_ms = if times_ms.is_empty() {
+        0.0
+    } else {
+        times_ms.iter().sum::<f64>() / times_ms.len() as f64
+    };
+    let shots = (hits + misses).max(1) as f64;
+    let accuracy_pct = hits as f64 * 100.0 / shots;
+    let flicks_judged = sm.n_clean + sm.n_over + sm.n_under;
+    let score = compute_score(hits, misses, avg_ms, sm.over_pct, sm.under_pct, flicks_judged);
+    RoundMetrics {
+        sens,
+        cm360: games::cm_per_360(base_set.dpi, sens, base_set.yaw),
+        hits,
+        misses,
+        accuracy_pct,
+        avg_ms,
+        over_pct: sm.over_pct,
+        under_pct: sm.under_pct,
+        settle_ms: sm.median_settle_ms,
+        flicks_judged,
+        score,
+    }
+}
+
+/// Rounds a sensitivity cleanly to a precision matching its game scale
+/// (e.g. Valorant 0.365, CS2/CoD 3.65, Overwatch 14.5).
+pub fn round_sens(sens: f64) -> f64 {
+    let factor = if sens < 1.0 {
+        1000.0
+    } else if sens < 10.0 {
+        100.0
+    } else {
+        10.0
+    };
+    (sens * factor).round() / factor
+}
+
+/// Formats a sensitivity with appropriate decimals for display.
+pub fn format_sens(sens: f64) -> String {
+    if sens < 1.0 {
+        format!("{:.3}", sens)
+    } else if sens < 10.0 {
+        format!("{:.2}", sens)
+    } else {
+        format!("{:.1}", sens)
+    }
+}
+
+/// Result of recording a finished round in `CalibrationSession`.
+#[derive(Clone, Debug)]
+pub enum RoundAdvance {
+    /// Round A done; proceed to Round B of the same stage.
+    NextRoundInStage,
+    /// Stage finished; proceed to the next stage with a narrower bracket.
+    NextStage {
+        completed: CalibrationStage,
+        next_spread_pct: f64,
+    },
+    /// All 5 stages finished; final recommendation ready.
+    Finished(CalibrationRun),
+}
+
+/// Platform-independent state machine for an interactive 5-stage calibration.
+pub struct CalibrationSession {
+    pub game_id: String,
+    pub game_name: String,
+    pub base_set: Settings,
+    pub sens_min: f64,
+    pub sens_max: f64,
+    pub start_sens: f64,
+    pub center_sens: f64,
+    pub stage_idx: usize,
+    pub round_in_stage: usize, // 0 = A, 1 = B
+    high_first: bool,
+    first_round: Option<RoundMetrics>,
+    pub stages: Vec<CalibrationStage>,
+    rng: Rng,
+}
+
+impl CalibrationSession {
+    pub fn new(game_id: String, game_name: String, base_set: Settings, sens_min: f64, sens_max: f64, seed: u64) -> Self {
+        let min = sens_min.max(1e-4);
+        let max = sens_max.max(min * 2.0);
+        let start = base_set.sens.clamp(min, max);
+        let mut rng = Rng::new(seed);
+        let high_first = (rng.next() & 1) == 1;
+        CalibrationSession {
+            game_id,
+            game_name,
+            base_set,
+            sens_min: min,
+            sens_max: max,
+            start_sens: start,
+            center_sens: start,
+            stage_idx: 0,
+            round_in_stage: 0,
+            high_first,
+            first_round: None,
+            stages: Vec::with_capacity(STAGES),
+            rng,
+        }
+    }
+
+    pub fn stage_number(&self) -> usize {
+        (self.stage_idx + 1).min(STAGES)
+    }
+
+    pub fn round_letter(&self) -> char {
+        if self.round_in_stage == 0 { 'A' } else { 'B' }
+    }
+
+    pub fn current_spread_pct(&self) -> f64 {
+        SPREADS[self.stage_idx.min(STAGES - 1)] * 100.0
+    }
+
+    /// (low_sens, high_sens) for the current stage, clamped to the game's range.
+    pub fn current_pair(&self) -> (f64, f64) {
+        let sp = SPREADS[self.stage_idx.min(STAGES - 1)];
+        let lo = (self.center_sens * (1.0 - sp)).clamp(self.sens_min, self.sens_max);
+        let hi = (self.center_sens * (1.0 + sp)).clamp(self.sens_min, self.sens_max);
+        (lo, hi)
+    }
+
+    /// The blind sensitivity to use for the currently active round (A or B).
+    pub fn current_round_sens(&self) -> f64 {
+        let (lo, hi) = self.current_pair();
+        let is_high = (self.round_in_stage == 0) == self.high_first;
+        if is_high { hi } else { lo }
+    }
+
+    /// Records the finished round and advances the state machine.
+    pub fn record_round(&mut self, hits: u32, misses: u32, times_ms: &[f64], evs: &[Ev], date: &str, id: &str) -> RoundAdvance {
+        let sens = self.current_round_sens();
+        let metrics = evaluate_round(sens, &self.base_set, hits, misses, times_ms, evs);
+        self.record_metrics(metrics, date, id)
+    }
+
+    /// Records pre-evaluated metrics (useful for deterministic tests and simulations).
+    pub fn record_metrics(&mut self, metrics: RoundMetrics, date: &str, id: &str) -> RoundAdvance {
+        if self.round_in_stage == 0 {
+            self.first_round = Some(metrics);
+            self.round_in_stage = 1;
+            return RoundAdvance::NextRoundInStage;
+        }
+        let first = self.first_round.take().unwrap();
+        let (low, high) = if self.high_first { (metrics, first) } else { (first, metrics) };
+        let (winner, next_center) = resolve_stage(self.center_sens, &low, &high, self.sens_min, self.sens_max);
+        let stage = CalibrationStage {
+            stage: self.stage_idx + 1,
+            center_sens: self.center_sens,
+            spread_pct: SPREADS[self.stage_idx] * 100.0,
+            low,
+            high,
+            winner,
+            next_center_sens: next_center,
+        };
+        self.center_sens = next_center;
+        self.stages.push(stage.clone());
+        self.stage_idx += 1;
+        self.round_in_stage = 0;
+
+        if self.stage_idx >= STAGES {
+            let run = self.finalize(date, id);
+            RoundAdvance::Finished(run)
+        } else {
+            self.high_first = (self.rng.next() & 1) == 1;
+            RoundAdvance::NextStage {
+                completed: stage,
+                next_spread_pct: SPREADS[self.stage_idx] * 100.0,
+            }
+        }
+    }
+
+    fn finalize(&self, date: &str, id: &str) -> CalibrationRun {
+        let rec = round_sens(self.center_sens.clamp(self.sens_min, self.sens_max));
+        let start_cm360 = games::cm_per_360(self.base_set.dpi, self.start_sens, self.base_set.yaw);
+        let rec_cm360 = games::cm_per_360(self.base_set.dpi, rec, self.base_set.yaw);
+        let (confidence, verdict) = build_verdict(&self.stages, self.start_sens, rec, rec_cm360);
+        CalibrationRun {
+            id: id.to_string(),
+            date: date.to_string(),
+            game_id: self.game_id.clone(),
+            game_name: self.game_name.clone(),
+            dpi: self.base_set.dpi,
+            fov: self.base_set.fov,
+            yaw: self.base_set.yaw,
+            start_sens: self.start_sens,
+            start_cm360,
+            recommended_sens: rec,
+            recommended_cm360: rec_cm360,
+            confidence,
+            verdict,
+            applied: false,
+            stages: self.stages.clone(),
+        }
+    }
+}
+
+/// Decides the winner of a stage and computes the next center using the
+/// geometric midpoint between the current center and the winning side.
+pub fn resolve_stage(center: f64, low: &RoundMetrics, high: &RoundMetrics, sens_min: f64, sens_max: f64) -> (StageWinner, f64) {
+    let max_s = low.score.max(high.score);
+    let rel_diff = if max_s > 0.0 {
+        (low.score - high.score).abs() / max_s
+    } else {
+        0.0
+    };
+    if rel_diff < TIE_MARGIN {
+        return (StageWinner::Tie, center.clamp(sens_min, sens_max));
+    }
+    if low.score > high.score {
+        let next = (center * low.sens).sqrt().clamp(sens_min, sens_max);
+        (StageWinner::Low, next)
+    } else {
+        let next = (center * high.sens).sqrt().clamp(sens_min, sens_max);
+        (StageWinner::High, next)
+    }
+}
+
+fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, rec_cm360: f64) -> (Confidence, String) {
+    let mut acc_sum = 0.0;
+    let mut n = 0.0;
+    for s in stages {
+        acc_sum += s.low.accuracy_pct + s.high.accuracy_pct;
+        n += 2.0;
+    }
+    let avg_acc = if n > 0.0 { acc_sum / n } else { 0.0 };
+
+    // Count how often consecutive non-tie stages reversed direction in the last 3 stages.
+    let mut reversals = 0usize;
+    let mut prev_dir: Option<StageWinner> = None;
+    for s in stages.iter().skip(stages.len().saturating_sub(3)) {
+        if s.winner != StageWinner::Tie {
+            if let Some(p) = prev_dir {
+                if p != s.winner {
+                    reversals += 1;
+                }
+            }
+            prev_dir = Some(s.winner);
+        }
+    }
+    // Check whether the final stage showed a tight pair (settled on the peak)
+    // or clean accuracy.
+    let final_spread_tight = stages.last().map(|s| {
+        let hi = s.low.score.max(s.high.score);
+        if hi <= 0.0 {
+            false
+        } else {
+            (s.low.score - s.high.score).abs() / hi <= 0.12
+        }
+    }).unwrap_or(false);
+
+    let confidence = if avg_acc < 60.0 || stages.is_empty() {
+        Confidence::Low
+    } else if avg_acc >= 75.0 && (reversals <= 1 || final_spread_tight) {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    };
+
+    let pct = if start_sens > 0.0 {
+        (rec_sens - start_sens) / start_sens * 100.0
+    } else {
+        0.0
+    };
+    let mut verdict = if pct.abs() < 3.0 {
+        format!(
+            "Your current sensitivity ({}) is already right near your sweet spot ({}, {:.1} cm/360°). No big change needed.",
+            format_sens(start_sens),
+            format_sens(rec_sens),
+            rec_cm360
+        )
+    } else if rec_sens < start_sens {
+        format!(
+            "Recommended sensitivity: {} ({:.1} cm/360°), {:.0}% lower than your current {}. You were steadier and more accurate with a slower mouse.",
+            format_sens(rec_sens),
+            rec_cm360,
+            pct.abs(),
+            format_sens(start_sens)
+        )
+    } else {
+        format!(
+            "Recommended sensitivity: {} ({:.1} cm/360°), {:.0}% higher than your current {}. You acquired targets faster without losing control.",
+            format_sens(rec_sens),
+            rec_cm360,
+            pct.abs(),
+            format_sens(start_sens)
+        )
+    };
+
+    if confidence == Confidence::Low {
+        verdict.push_str(" Accuracy was low during the run, so repeat this calibration once more before switching.");
+    }
+    (confidence, verdict)
+}
+
+// ---------------------------------------------------------------- persistence
+
+const HISTORY_FILE: &str = "calibration_history.json";
+
+pub fn load_history(base: &Path) -> Vec<CalibrationRun> {
+    let p = base.join(HISTORY_FILE);
+    match std::fs::read_to_string(&p) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn save_history(base: &Path, runs: &[CalibrationRun]) {
+    if let Ok(s) = serde_json::to_string_pretty(runs) {
+        let tmp = base.join("calibration_history.json.tmp");
+        let dst = base.join(HISTORY_FILE);
+        if std::fs::write(&tmp, &s).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::write(&dst, &s);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+pub fn append_run(base: &Path, run: CalibrationRun) {
+    let mut runs = load_history(base);
+    runs.push(run);
+    save_history(base, &runs);
+}
+
+pub fn mark_applied(base: &Path, id: &str) {
+    let mut runs = load_history(base);
+    let mut changed = false;
+    for r in &mut runs {
+        if r.id == id && !r.applied {
+            r.applied = true;
+            changed = true;
+        }
+    }
+    if changed {
+        save_history(base, &runs);
+    }
+}
+
+pub fn delete_run(base: &Path, id: &str) {
+    let mut runs = load_history(base);
+    let before = runs.len();
+    runs.retain(|r| r.id != id);
+    if runs.len() != before {
+        save_history(base, &runs);
+    }
+}
+
+/// Builds a realistic simulated calibration run (used by Studio `--demo` mode).
+pub fn demo_run(id: &str, date: &str, game_id: &str, game_name: &str, dpi: f64, yaw: f64, start_sens: f64, target_sens: f64, applied: bool) -> CalibrationRun {
+    let mut set = Settings::new(dpi, start_sens, 100.0);
+    set.yaw = yaw;
+    let mut sess = CalibrationSession::new(game_id.into(), game_name.into(), set, 0.05, 50.0, 42);
+    loop {
+        let s = sess.current_round_sens();
+        let dist = ((s / target_sens).ln()).abs();
+        // Simulated player peaks around target_sens: higher accuracy & faster time there,
+        // more overshoot when above target_sens, more undershoot when below.
+        let acc = (0.94 - dist * 0.28).clamp(0.65, 0.96);
+        let hits = TARGETS_PER_ROUND;
+        let misses = ((hits as f64 / acc) - hits as f64).round().max(0.0) as u32;
+        let avg_ms = 435.0 + dist * 210.0;
+        let over_pct = if s > target_sens { (14.0 + dist * 48.0).min(55.0) } else { (10.0 - dist * 6.0).max(4.0) };
+        let under_pct = if s < target_sens { (14.0 + dist * 42.0).min(50.0) } else { (10.0 - dist * 6.0).max(4.0) };
+        let m = RoundMetrics {
+            sens: s,
+            cm360: games::cm_per_360(dpi, s, yaw),
+            hits,
+            misses,
+            accuracy_pct: hits as f64 * 100.0 / (hits + misses).max(1) as f64,
+            avg_ms,
+            over_pct,
+            under_pct,
+            settle_ms: 115.0 + dist * 70.0,
+            flicks_judged: 12,
+            score: compute_score(hits, misses, avg_ms, over_pct, under_pct, 12),
+        };
+        match sess.record_metrics(m, date, id) {
+            RoundAdvance::Finished(mut run) => {
+                run.applied = applied;
+                return run;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_metrics(sens: f64, target_sens: f64, dpi: f64, yaw: f64) -> RoundMetrics {
+        // Unimodal performance curve peaking at target_sens.
+        let err = (sens / target_sens).ln().abs();
+        let acc = (0.95 - err * 0.35).clamp(0.50, 0.97);
+        let hits = TARGETS_PER_ROUND;
+        let misses = ((hits as f64 / acc) - hits as f64).round().max(0.0) as u32;
+        let avg_ms = 420.0 + err * 240.0;
+        let over_pct = if sens > target_sens { (12.0 + err * 50.0).min(60.0) } else { 8.0 };
+        let under_pct = if sens < target_sens { (12.0 + err * 45.0).min(55.0) } else { 8.0 };
+        let score = compute_score(hits, misses, avg_ms, over_pct, under_pct, 12);
+        RoundMetrics {
+            sens,
+            cm360: games::cm_per_360(dpi, sens, yaw),
+            hits,
+            misses,
+            accuracy_pct: hits as f64 * 100.0 / (hits + misses).max(1) as f64,
+            avg_ms,
+            over_pct,
+            under_pct,
+            settle_ms: 120.0,
+            flicks_judged: 12,
+            score,
+        }
+    }
+
+    #[test]
+    fn converges_toward_lower_optimum() {
+        let set = Settings::new(1600.0, 5.0, 100.0);
+        let true_opt = 3.5;
+        let mut sess = CalibrationSession::new("cod".into(), "Call of Duty".into(), set, 0.5, 20.0, 123);
+        let mut final_run = None;
+        for _ in 0..10 {
+            let s = sess.current_round_sens();
+            let m = fake_metrics(s, true_opt, set.dpi, set.yaw);
+            if let RoundAdvance::Finished(run) = sess.record_metrics(m, "2026-12-26 12:00", "2026-12-26_12-00") {
+                final_run = Some(run);
+            }
+        }
+        let run = final_run.expect("should finish after 10 rounds");
+        assert_eq!(run.stages.len(), STAGES);
+        assert!(
+            (run.recommended_sens - true_opt).abs() / true_opt < 0.06,
+            "expected near {}, got {}",
+            true_opt,
+            run.recommended_sens
+        );
+        assert_eq!(run.confidence, Confidence::High);
+        assert!(run.verdict.contains("lower"));
+    }
+
+    #[test]
+    fn converges_toward_higher_optimum() {
+        let mut set = Settings::new(800.0, 0.30, 103.0);
+        set.yaw = 0.07;
+        let true_opt = 0.42;
+        let mut sess = CalibrationSession::new("valorant".into(), "Valorant".into(), set, 0.05, 5.0, 777);
+        let mut final_run = None;
+        for _ in 0..10 {
+            let s = sess.current_round_sens();
+            let m = fake_metrics(s, true_opt, set.dpi, set.yaw);
+            if let RoundAdvance::Finished(run) = sess.record_metrics(m, "2026-12-26 12:00", "2026-12-26_12-00") {
+                final_run = Some(run);
+            }
+        }
+        let run = final_run.expect("should finish after 10 rounds");
+        assert!(
+            (run.recommended_sens - true_opt).abs() / true_opt < 0.06,
+            "expected near {}, got {}",
+            true_opt,
+            run.recommended_sens
+        );
+        assert!(run.verdict.contains("higher"));
+    }
+
+    #[test]
+    fn stays_centered_when_already_optimal() {
+        let set = Settings::new(1600.0, 3.1, 100.0);
+        let mut sess = CalibrationSession::new("cod".into(), "Call of Duty".into(), set, 0.5, 20.0, 99);
+        let mut final_run = None;
+        for _ in 0..10 {
+            let s = sess.current_round_sens();
+            let m = fake_metrics(s, 3.1, set.dpi, set.yaw);
+            if let RoundAdvance::Finished(run) = sess.record_metrics(m, "2026-12-26 12:00", "2026-12-26_12-00") {
+                final_run = Some(run);
+            }
+        }
+        let run = final_run.unwrap();
+        assert!((run.recommended_sens - 3.1).abs() / 3.1 < 0.05, "got {}", run.recommended_sens);
+    }
+
+    #[test]
+    fn tie_keeps_center() {
+        let m_lo = RoundMetrics { sens: 2.0, cm360: 30.0, hits: 16, misses: 2, accuracy_pct: 88.9, avg_ms: 500.0, over_pct: 10.0, under_pct: 10.0, settle_ms: 100.0, flicks_judged: 10, score: 1.70 };
+        let m_hi = RoundMetrics { sens: 4.0, cm360: 15.0, score: 1.72, ..m_lo.clone() };
+        let (w, next) = resolve_stage(3.0, &m_lo, &m_hi, 0.5, 20.0);
+        assert_eq!(w, StageWinner::Tie);
+        assert!((next - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn score_penalizes_excess_overshoot() {
+        let clean = compute_score(16, 2, 480.0, 8.0, 8.0, 12);
+        let overshooting = compute_score(16, 2, 480.0, 45.0, 5.0, 12);
+        assert!(clean > overshooting);
+    }
+
+    #[test]
+    fn history_roundtrip_and_apply() {
+        let dir = std::env::temp_dir().join(format!("aimlens-cal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = demo_run("2026-12-26_12-00", "2026-12-26 12:00", "cod", "Call of Duty", 1600.0, 0.0066, 5.0, 3.6, false);
+        append_run(&dir, run);
+        let loaded = load_history(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].applied);
+        mark_applied(&dir, "2026-12-26_12-00");
+        let loaded2 = load_history(&dir);
+        assert!(loaded2[0].applied);
+        delete_run(&dir, "2026-12-26_12-00");
+        assert!(load_history(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calibration_html_contains_expected_sections() {
+        let run = demo_run("2026-12-26_12-00", "2026-12-26 12:00", "cod", "Call of Duty", 1600.0, 0.0066, 5.0, 3.5, false);
+        let html = crate::report::calibration_html(&run);
+        assert!(html.contains("Sensitivity calibration"));
+        assert!(html.contains("Call of Duty"));
+        assert!(html.contains("<svg"));
+        assert!(html.contains("Stage 1"));
+        assert!(html.contains("Stage 5"));
+        assert!(html.contains(&format_sens(run.recommended_sens)));
+    }
+}

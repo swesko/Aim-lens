@@ -2,6 +2,7 @@
 //! no scripts, no internet. Opens in any browser.
 
 use crate::analysis::{Level, Settings, Summary, HEAD_30M_DEG};
+use crate::calibrate::{format_sens, CalibrationRun, Confidence, StageWinner};
 
 pub struct AimTestRow {
     pub mult: f64,
@@ -433,6 +434,165 @@ pub fn score(r: &AimTestRow) -> f64 {
         return 0.0;
     }
     acc * 1000.0 / r.avg_ms
+}
+
+/// Self-contained HTML report for a completed 5-stage sensitivity calibration.
+pub fn calibration_html(run: &CalibrationRun) -> String {
+    let mut h = String::new();
+    h += &format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Sensitivity calibration</title><style>{CSS}</style></head><body><main>"
+    );
+    h += "<h1>Sensitivity calibration</h1>";
+    h += &format!(
+        "<p class=\"sub\">{} · {} · started at {} ({:.1} cm/360°) at {:.0} DPI · {} blind stages</p>",
+        esc(&run.date),
+        esc(&run.game_name),
+        format_sens(run.start_sens),
+        run.start_cm360,
+        run.dpi,
+        run.stages.len()
+    );
+
+    let pct = if run.start_sens > 0.0 {
+        (run.recommended_sens - run.start_sens) / run.start_sens * 100.0
+    } else {
+        0.0
+    };
+    let delta_note = if pct.abs() < 0.5 {
+        "same as starting sensitivity".to_string()
+    } else {
+        format!("{:+.0}% vs starting {}", pct, format_sens(run.start_sens))
+    };
+    let badge_cls = match run.confidence {
+        Confidence::High => "b-good",
+        Confidence::Medium => "b-watch",
+        Confidence::Low => "b-problem",
+    };
+
+    h += "<div class=\"tiles\">";
+    h += &format!(
+        "<div class=\"tile\"><div class=\"k\">Recommended sensitivity</div><div class=\"v\">{}</div><div class=\"n\">{}</div></div>",
+        format_sens(run.recommended_sens),
+        esc(&delta_note)
+    );
+    h += &format!(
+        "<div class=\"tile\"><div class=\"k\">Turn distance</div><div class=\"v\">{:.1} cm</div><div class=\"n\">per 360° (was {:.1} cm)</div></div>",
+        run.recommended_cm360, run.start_cm360
+    );
+    h += &format!(
+        "<div class=\"tile\"><div class=\"k\">Confidence</div><div class=\"v\">{}</div><div class=\"n\">based on accuracy and convergence</div></div>",
+        run.confidence.label()
+    );
+    h += "</div>";
+
+    h += &format!(
+        "<div class=\"card\"><div class=\"find\"><span class=\"badge {}\">{} confidence</span><div><h3>{}</h3><p>Each stage paired a lower and a higher sensitivity in blind order and scored them on accuracy, time per target and flick control (overshoot/undershoot).</p></div></div></div>",
+        badge_cls,
+        run.confidence.label(),
+        esc(&run.verdict)
+    );
+
+    // Inline SVG convergence chart showing the narrowing bracket and center path.
+    if !run.stages.is_empty() {
+        let mut all_vals: Vec<f64> = vec![run.start_sens, run.recommended_sens];
+        for s in &run.stages {
+            all_vals.push(s.low.sens);
+            all_vals.push(s.high.sens);
+            all_vals.push(s.center_sens);
+            all_vals.push(s.next_center_sens);
+        }
+        let ymin = all_vals.iter().cloned().fold(f64::INFINITY, f64::min) * 0.92;
+        let ymax = all_vals.iter().cloned().fold(0.0, f64::max) * 1.08;
+        let span = (ymax - ymin).max(1e-6);
+        let w = 900.0;
+        let hh = 240.0;
+        let (l, r, t, b) = (56.0, 24.0, 20.0, 38.0);
+        let cols = run.stages.len() + 1; // Stage 1..N + Result
+        let x_at = |idx: usize| l + (w - l - r) * (idx as f64 / cols as f64);
+        let y_at = |v: f64| hh - b - ((v - ymin) / span) * (hh - t - b);
+
+        let mut svg = format!(r#"<svg viewBox="0 0 {w} {hh}" role="img">"#);
+        for i in 0..=4 {
+            let v = ymin + span * (i as f64 / 4.0);
+            let y = y_at(v);
+            svg += &format!(r#"<line x1="{l}" x2="{}" y1="{y:.1}" y2="{y:.1}" stroke="var(--grid)"/>"#, w - r);
+            svg += &format!(r#"<text x="{}" y="{:.1}" text-anchor="end">{}</text>"#, l - 8.0, y + 4.0, format_sens(v));
+        }
+        // Bracket band polygon (low..high per stage)
+        let mut hi_pts = Vec::new();
+        let mut lo_pts = Vec::new();
+        for (i, s) in run.stages.iter().enumerate() {
+            let x = x_at(i + 1);
+            hi_pts.push(format!("{x:.1},{:.1}", y_at(s.high.sens)));
+            lo_pts.push(format!("{x:.1},{:.1}", y_at(s.low.sens)));
+        }
+        let mut poly = hi_pts.clone();
+        lo_pts.reverse();
+        poly.extend(lo_pts);
+        svg += &format!(r#"<polygon points="{}" fill="var(--s1)" fill-opacity="0.14"/>"#, poly.join(" "));
+
+        // Center sensitivity line from Start (0) through stages to Result
+        let mut c_pts = vec![format!("{:.1},{:.1}", x_at(0), y_at(run.start_sens))];
+        for (i, s) in run.stages.iter().enumerate() {
+            c_pts.push(format!("{:.1},{:.1}", x_at(i + 1), y_at(s.next_center_sens)));
+        }
+        svg += &format!(r#"<polyline fill="none" stroke="var(--s1)" stroke-width="2.5" points="{}"/>"#, c_pts.join(" "));
+
+        // Labels and dots
+        svg += &format!(r#"<circle cx="{:.1}" cy="{:.1}" r="4" fill="var(--s1)"/>"#, x_at(0), y_at(run.start_sens));
+        svg += &format!(r#"<text x="{:.1}" y="{:.1}" text-anchor="middle">Start</text>"#, x_at(0), hh - 14.0);
+        for (i, s) in run.stages.iter().enumerate() {
+            let x = x_at(i + 1);
+            svg += &format!(r#"<circle cx="{x:.1}" cy="{:.1}" r="3.5" fill="var(--warn)"/>"#, y_at(s.high.sens));
+            svg += &format!(r#"<circle cx="{x:.1}" cy="{:.1}" r="3.5" fill="var(--good)"/>"#, y_at(s.low.sens));
+            svg += &format!(r#"<circle cx="{x:.1}" cy="{:.1}" r="4.5" fill="var(--s1)"/>"#, y_at(s.next_center_sens));
+            svg += &format!(r#"<text x="{x:.1}" y="{:.1}" text-anchor="middle">Stage {}</text>"#, hh - 14.0, s.stage);
+        }
+        svg += "</svg>";
+
+        h += "<div class=\"card\"><b>How the sensitivity narrowed</b><p class=\"explain\">Shaded band = low and high tested in each stage; blue line = running center after each stage.</p>";
+        h += &svg;
+        h += "</div>";
+    }
+
+    h += "<div class=\"card\"><b>Stage-by-stage breakdown</b><table><tr><th>Stage</th><th>Spread</th><th>Lower tested</th><th>Higher tested</th><th>Winner</th><th>New center</th></tr>";
+    for s in &run.stages {
+        let lo_txt = format!(
+            "{}{} ({:.0}%, {:.0} ms, {:.0}% past, score {:.2})",
+            if s.winner == StageWinner::Low { "★ " } else { "" },
+            format_sens(s.low.sens),
+            s.low.accuracy_pct,
+            s.low.avg_ms,
+            s.low.over_pct,
+            s.low.score
+        );
+        let hi_txt = format!(
+            "{}{} ({:.0}%, {:.0} ms, {:.0}% past, score {:.2})",
+            if s.winner == StageWinner::High { "★ " } else { "" },
+            format_sens(s.high.sens),
+            s.high.accuracy_pct,
+            s.high.avg_ms,
+            s.high.over_pct,
+            s.high.score
+        );
+        h += &format!(
+            "<tr><td>Stage {}</td><td>±{:.0}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            s.stage,
+            s.spread_pct,
+            esc(&lo_txt),
+            esc(&hi_txt),
+            s.winner.label(),
+            format_sens(s.next_center_sens)
+        );
+    }
+    h += "</table></div>";
+
+    h += &format!(
+        "<div class=\"card\"><p class=\"note\">The calibration turns the view the same way {} does for your sensitivity and field of view, then narrows in on the setting where you combine accuracy, speed and flick control best. Try the recommended sensitivity for a few sessions in game to let muscle memory settle.</p></div>",
+        esc(&run.game_name)
+    );
+    h += "</main></body></html>";
+    h
 }
 
 #[cfg(test)]

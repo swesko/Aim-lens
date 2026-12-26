@@ -4,7 +4,9 @@ use super::theme::*;
 use super::widgets::*;
 use super::{now, open_path, set_start_with_windows, Edit, Studio, Tab};
 use aimlens::analysis::{COD_YAW, HEAD_30M_DEG};
+use aimlens::calibrate::{self, format_sens, CalibrationRun, Confidence, StageWinner, STAGES, TARGETS_PER_ROUND as CAL_TARGETS_PER_ROUND};
 use aimlens::games;
+use aimlens::report;
 use aimlens::store::{self, cm_per_360, SessionData, SessionEntry};
 use egui::{vec2, Align, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 
@@ -12,6 +14,7 @@ const CMD_START: usize = 110;
 const CMD_STOP: usize = 111;
 const CMD_AIMTEST: usize = 102;
 const CMD_CHECK: usize = 107;
+const CMD_CALIBRATE: usize = 108;
 
 const LANDING_LABELS: [&str; 7] = ["far\nshort", "short", "a bit\nshort", "on\ntarget", "a bit\npast", "past", "far\npast"];
 const CTX_LABELS: [&str; 4] = ["stopped", "following", "still\nflicking", "correcting"];
@@ -98,6 +101,7 @@ pub fn frame(st: &mut Studio, ui: &mut Ui) {
             Tab::Compare => compare(st, ui),
             Tab::Trends => trends(st, ui),
             Tab::AimTests => aimtests(st, ui),
+            Tab::Calibrate => calibrate_page(st, ui),
             Tab::Mouse => mouse(st, ui),
             Tab::Settings => settings(st, ui),
             Tab::Log => log(st, ui),
@@ -145,6 +149,7 @@ fn header(st: &mut Studio, ui: &mut Ui) {
                     GOOD,
                 ),
                 "aimtest" => ("Aim test running".to_string(), S4),
+                "calibrate" => ("Sensitivity calibration running".to_string(), S6),
                 "check" => ("Mouse check running".to_string(), S4),
                 _ => ("Not recording".to_string(), S1),
             }
@@ -156,7 +161,10 @@ fn header(st: &mut Studio, ui: &mut Ui) {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let state = if alive { s.state.as_str() } else { "" };
-            let busy = matches!(state, "aimtest" | "check");
+            let busy = matches!(state, "aimtest" | "calibrate" | "check");
+            if ui.add_enabled(!busy && state != "recording", egui::Button::new("Calibrate")).on_hover_text("5 blind stages to narrow down your best sensitivity automatically. Not while a game is open.").clicked() {
+                st.send(CMD_CALIBRATE);
+            }
             if ui.add_enabled(!busy && state != "recording", egui::Button::new("Aim test")).on_hover_text("Three blind rounds at your sensitivity, 15% lower and 15% higher. Not while a game is open.").clicked() {
                 st.send(CMD_AIMTEST);
             }
@@ -201,6 +209,7 @@ fn nav(st: &mut Studio, ui: &mut Ui) {
         (Tab::Compare, S2, "Compare"),
         (Tab::Trends, S7, "Trends"),
         (Tab::AimTests, S4, "Aim tests"),
+        (Tab::Calibrate, S6, "Calibrate"),
         (Tab::Mouse, S5, "Mouse"),
         (Tab::Settings, INK2, "Settings"),
         (Tab::Log, INK2, "Log"),
@@ -1010,6 +1019,9 @@ fn aimtests(st: &mut Studio, ui: &mut Ui) {
             if ui.add(egui::Button::new(RichText::new("Run aim test").color(INK)).fill(hex(0x1f3f66))).clicked() {
                 st.send(CMD_AIMTEST);
             }
+            if ui.button("Guided calibration ->").on_hover_text("Open the 5-stage adaptive sensitivity finder").clicked() {
+                st.tab = Tab::Calibrate;
+            }
         });
     });
     ui.label(small(format!("Real hits and misses. Three blind rounds: your {} sensitivity, 15% lower and 15% higher. Play it outside the game, on a few different days. The main game is set under Settings.", st.cfg.main_game().name)));
@@ -1065,6 +1077,305 @@ fn aimtests(st: &mut Studio, ui: &mut Ui) {
             }
         });
     });
+}
+
+// ---------------------------------------------------------------- calibrate
+
+fn apply_calibration(st: &mut Studio, run: &CalibrationRun) {
+    let idx = st
+        .cfg
+        .games
+        .iter()
+        .position(|g| g.id == run.game_id)
+        .or_else(|| st.cfg.games.iter().position(|g| g.name.eq_ignore_ascii_case(&run.game_name)));
+    let Some(i) = idx else {
+        st.toast(&format!("Could not find {} in your games list.", run.game_name));
+        return;
+    };
+    let name = st.cfg.games[i].name.clone();
+    st.cfg.games[i].sens = run.recommended_sens;
+    st.cfg.save(&st.base);
+    st.cfg_dirty_at = None;
+    calibrate::mark_applied(&st.base, &run.id);
+    st.calibrations = calibrate::load_history(&st.base);
+    store::log(
+        &st.base,
+        "window",
+        &format!("applied calibrated sensitivity {} ({:.1} cm/360°) to {}", format_sens(run.recommended_sens), run.recommended_cm360, name),
+    );
+    st.toast(&format!("Applied {} to {}. New recordings use this sensitivity.", format_sens(run.recommended_sens), name));
+}
+
+fn open_calibration_report(st: &Studio, run: &CalibrationRun) {
+    let dir = st.base.join("reports");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("calibrate-{}.html", run.id));
+    if !path.exists() {
+        let _ = std::fs::write(&path, report::calibration_html(run));
+    }
+    open_path(&path);
+}
+
+fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
+    let main_game = st.cfg.main_game().clone();
+    let busy = st
+        .status
+        .as_ref()
+        .map(|s| matches!(s.state.as_str(), "recording" | "aimtest" | "calibrate" | "check"))
+        .unwrap_or(false);
+
+    ui.horizontal(|ui| {
+        ui.label(h1("Sensitivity calibration"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new(RichText::new("Start calibration").color(INK)).fill(hex(0x165a2d)))
+                .on_hover_text("Runs 5 blind narrowing stages outside the game to find your best sensitivity")
+                .clicked()
+            {
+                st.send(CMD_CALIBRATE);
+            }
+        });
+    });
+    ui.label(small(format!(
+        "Guided {}–stage blind finder for {} (current: {} · {:.1} cm/360° at {:.0} DPI). Starts ±35% around your sensitivity and narrows to ±5% automatically using accuracy, speed and flick control. Change the main game under Settings.",
+        STAGES,
+        main_game.name,
+        format_sens(main_game.sens),
+        main_game.cm360(st.cfg.dpi),
+        st.cfg.dpi
+    )));
+    ui.add_space(10.0);
+
+    if st.calibrations.is_empty() {
+        card(ui, "Find your best sensitivity in ~2 minutes", "", |ui| {
+            ui.label("How it works:");
+            ui.add_space(4.0);
+            ui.label(format!("1. {} stages, 2 short blind rounds of {} targets per stage (lower vs higher in random order).", STAGES, CAL_TARGETS_PER_ROUND));
+            ui.label("2. Aim Lens scores each round objectively from hit rate, time per target and overshoot/undershoot control.");
+            ui.label("3. After each stage the bracket narrows around the better setting (±35% -> ±24% -> ±16% -> ±10% -> ±5%).");
+            ui.label("4. When finished, review the convergence chart and apply the recommended sensitivity to your game in one click.");
+            ui.add_space(10.0);
+            if ui.add_enabled(!busy, egui::Button::new(RichText::new("Start calibration").color(INK)).fill(hex(0x165a2d))).clicked() {
+                st.send(CMD_CALIBRATE);
+            }
+        });
+        return;
+    }
+
+    // Resolve selected run (defaulting to the most recent run).
+    let selected_id = st
+        .selected_cal
+        .clone()
+        .filter(|id| st.calibrations.iter().any(|r| &r.id == id))
+        .unwrap_or_else(|| st.calibrations.last().unwrap().id.clone());
+    let run = st.calibrations.iter().find(|r| r.id == selected_id).cloned().unwrap();
+
+    // Check whether the game's current sensitivity already matches this recommendation.
+    let current_game_sens = st
+        .cfg
+        .game(&run.game_id)
+        .or_else(|| st.cfg.games.iter().find(|g| g.name.eq_ignore_ascii_case(&run.game_name)))
+        .map(|g| g.sens);
+    let already_matches = current_game_sens.map(|s| (s - run.recommended_sens).abs() < 1e-3).unwrap_or(false);
+
+    // Top bar for the selected run: selector + Full report + Apply button.
+    let mut apply_run: Option<CalibrationRun> = None;
+    let mut delete_id: Option<String> = None;
+    ui.horizontal(|ui| {
+        if st.calibrations.len() > 1 {
+            ui.label(small("Run:"));
+            let cur_label = format!("{} · {} -> {}", run.date, run.game_name, format_sens(run.recommended_sens));
+            egui::ComboBox::from_id_salt("cal-select").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
+                for r in st.calibrations.iter().rev() {
+                    let lbl = format!("{} · {} ({} -> {})", r.date, r.game_name, format_sens(r.start_sens), format_sens(r.recommended_sens));
+                    if ui.selectable_label(r.id == selected_id, lbl).clicked() {
+                        st.selected_cal = Some(r.id.clone());
+                    }
+                }
+            });
+        } else {
+            ui.label(small(format!("{} · {} · {:.0} DPI", run.date, run.game_name, run.dpi)));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if already_matches {
+                pill(ui, &format!("Applied to {}", run.game_name), GOOD);
+            } else if ui
+                .add(egui::Button::new(RichText::new(format!("Apply {} to {}", format_sens(run.recommended_sens), run.game_name)).color(INK)).fill(hex(0x1f3f66)))
+                .on_hover_text("Updates this game's sensitivity in Aim Lens settings and saves aimlens.ini")
+                .clicked()
+            {
+                apply_run = Some(run.clone());
+            }
+            if ui.button("Full report").on_hover_text("Opens the printable HTML report in your browser").clicked() {
+                open_calibration_report(st, &run);
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    // 4 KPI tiles
+    let pct = if run.start_sens > 0.0 {
+        (run.recommended_sens - run.start_sens) / run.start_sens * 100.0
+    } else {
+        0.0
+    };
+    let delta_note = if pct.abs() < 0.5 {
+        format!("matches starting {}", format_sens(run.start_sens))
+    } else {
+        format!("{:+.0}% vs starting {}", pct, format_sens(run.start_sens))
+    };
+    let conf_col = match run.confidence {
+        Confidence::High => GOOD,
+        Confidence::Medium => WARN,
+        Confidence::Low => CRIT,
+    };
+    let (final_acc, final_ms) = run
+        .stages
+        .last()
+        .map(|s| ((s.low.accuracy_pct + s.high.accuracy_pct) / 2.0, (s.low.avg_ms + s.high.avg_ms) / 2.0))
+        .unwrap_or((0.0, 0.0));
+
+    ui.columns(4, |cols| {
+        kpi(&mut cols[0], "Recommended sensitivity", &format_sens(run.recommended_sens), &delta_note, Some(S1));
+        kpi(&mut cols[1], "Turn distance", &format!("{:.1} cm", run.recommended_cm360), &format!("per 360° (was {:.1} cm)", run.start_cm360), None);
+        kpi(&mut cols[2], "Confidence", run.confidence.label(), "accuracy & convergence", Some(conf_col));
+        kpi(&mut cols[3], "Final stage accuracy", &format!("{:.0}%", final_acc), &format!("avg {:.0} ms per target", final_ms), None);
+    });
+    ui.add_space(10.0);
+
+    finding(ui, run.confidence.level_str(), "Calibration result", &run.verdict);
+    ui.add_space(10.0);
+
+    // Convergence chart
+    if !run.stages.is_empty() {
+        card(ui, "How the sensitivity narrowed", "Solid blue = running center after each stage; dashed lines = lower and higher sensitivity tested in each stage", |ui| {
+            let mut center_pts = vec![[0.0, run.start_sens]];
+            let mut hi_pts = Vec::new();
+            let mut lo_pts = Vec::new();
+            for s in &run.stages {
+                let x = s.stage as f64;
+                center_pts.push([x, s.next_center_sens]);
+                hi_pts.push([x, s.high.sens]);
+                lo_pts.push([x, s.low.sens]);
+            }
+            let n_stages = run.stages.len();
+            lines(
+                ui,
+                "cal-conv",
+                vec![
+                    Series::new("Center sensitivity", S1, center_pts).points(),
+                    Series::new("Higher tested", WARN, hi_pts).dashed().points(),
+                    Series::new("Lower tested", GOOD, lo_pts).dashed().points(),
+                ],
+                LineOpts {
+                    height: 230.0,
+                    x_fmt: Box::new(move |x| {
+                        let i = x.round() as i64;
+                        if (x - i as f64).abs() > 1e-6 || i < 0 || i as usize > n_stages {
+                            String::new()
+                        } else if i == 0 {
+                            "Start".into()
+                        } else {
+                            format!("Stage {i}")
+                        }
+                    }),
+                    y_unit: "",
+                    vlines: Vec::new(),
+                    y_min: None,
+                    y_max: None,
+                    legend: true,
+                    x_whole: true,
+                    hide_y: false,
+                },
+            );
+        });
+        ui.add_space(10.0);
+
+        // Stage-by-stage breakdown table
+        card(ui, "Stage-by-stage breakdown", "Score combines accuracy, speed and flick control (overshoot/undershoot). Winning setting in green.", |ui| {
+            egui::Grid::new("cal-stages").striped(true).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
+                for h in ["Stage", "Spread", "Lower tested", "Higher tested", "Winner", "New center"] {
+                    ui.label(RichText::new(h).color(INK2).size(12.5));
+                }
+                ui.end_row();
+                for s in &run.stages {
+                    ui.label(format!("Stage {}", s.stage));
+                    ui.label(format!("±{:.0}%", s.spread_pct));
+                    let lo_txt = format!(
+                        "{}  ·  {:.0}%  ·  {:.0} ms  ·  {:.0}% past  ·  score {:.2}",
+                        format_sens(s.low.sens),
+                        s.low.accuracy_pct,
+                        s.low.avg_ms,
+                        s.low.over_pct,
+                        s.low.score
+                    );
+                    let hi_txt = format!(
+                        "{}  ·  {:.0}%  ·  {:.0} ms  ·  {:.0}% past  ·  score {:.2}",
+                        format_sens(s.high.sens),
+                        s.high.accuracy_pct,
+                        s.high.avg_ms,
+                        s.high.over_pct,
+                        s.high.score
+                    );
+                    ui.label(RichText::new(lo_txt).color(if s.winner == StageWinner::Low { GOOD } else { INK }));
+                    ui.label(RichText::new(hi_txt).color(if s.winner == StageWinner::High { GOOD } else { INK }));
+                    ui.label(s.winner.label());
+                    ui.label(RichText::new(format_sens(s.next_center_sens)).font(bold(13.5)).color(S1));
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(10.0);
+    }
+
+    // History table
+    card(ui, "Calibration history", "All completed runs. Click View to inspect a run or Apply to copy its sensitivity into Settings.", |ui| {
+        egui::Grid::new("cal-hist").striped(true).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
+            for h in ["Date", "Game", "Started", "Recommended", "Turn distance", "Confidence", "Status", ""] {
+                ui.label(RichText::new(h).color(INK2).size(12.5));
+            }
+            ui.end_row();
+            for r in st.calibrations.iter().rev() {
+                let is_sel = r.id == selected_id;
+                ui.label(RichText::new(&r.date).color(if is_sel { S1 } else { INK }));
+                ui.label(&r.game_name);
+                ui.label(format_sens(r.start_sens));
+                ui.label(RichText::new(format_sens(r.recommended_sens)).font(bold(13.5)));
+                ui.label(format!("{:.1} cm/360°", r.recommended_cm360));
+                let cc = match r.confidence {
+                    Confidence::High => GOOD,
+                    Confidence::Medium => WARN,
+                    Confidence::Low => CRIT,
+                };
+                ui.label(RichText::new(r.confidence.label()).color(cc));
+                ui.label(if r.applied { RichText::new("Applied").color(GOOD) } else { RichText::new("—").color(MUTED) });
+                ui.horizontal(|ui| {
+                    if ui.small_button(if is_sel { "Viewing" } else { "View" }).clicked() {
+                        st.selected_cal = Some(r.id.clone());
+                    }
+                    if ui.small_button("Apply").clicked() {
+                        apply_run = Some(r.clone());
+                    }
+                    if ui.small_button("Delete").clicked() {
+                        delete_id = Some(r.id.clone());
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    });
+
+    if let Some(r) = apply_run {
+        apply_calibration(st, &r);
+    }
+    if let Some(id) = delete_id {
+        calibrate::delete_run(&st.base, &id);
+        st.calibrations = calibrate::load_history(&st.base);
+        if st.selected_cal.as_deref() == Some(id.as_str()) {
+            st.selected_cal = st.calibrations.last().map(|r| r.id.clone());
+        }
+        st.toast("Calibration removed.");
+    }
 }
 
 // ---------------------------------------------------------------- mouse

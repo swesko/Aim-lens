@@ -283,7 +283,7 @@ pub fn read_log(base: &Path, max_lines: usize) -> Vec<String> {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
-    pub state: String, // "recording", "waiting", "idle", "aimtest", "check"
+    pub state: String, // "recording", "waiting", "idle", "aimtest", "calibrate", "check"
     pub secs: u64,
     pub game_in_front: bool,
     pub reports_per_s: u64,

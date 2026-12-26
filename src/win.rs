@@ -15,6 +15,7 @@
 #![allow(non_snake_case)]
 
 use crate::analysis::{self, Settings};
+use crate::calibrate::{self, CalibrationRun, CalibrationSession, RoundAdvance, StageWinner, STAGES, TARGETS_PER_ROUND as CAL_TARGETS_PER_ROUND, TARGET_RADIUS_DEG as CAL_TARGET_RADIUS_DEG};
 use crate::rec::{self, Ev};
 use crate::report;
 use crate::games;
@@ -55,6 +56,7 @@ pub const CMD_TOGGLE_REC: usize = 101;
 pub const CMD_AIMTEST: usize = 102;
 pub const CMD_OPEN_STUDIO: usize = 103;
 pub const CMD_CHECK: usize = 107;
+pub const CMD_CALIBRATE: usize = 108;
 pub const CMD_QUIT: usize = 202;
 pub const CMD_START_REC: usize = 110;
 pub const CMD_STOP_REC: usize = 111;
@@ -189,6 +191,7 @@ struct App {
     tick: u64,
     last_status: String,
     test: Option<Box<AimTest>>,
+    calibrate: Option<Box<CalibrationWindow>>,
     check: Option<Box<MouseCheck>>,
     /// the known game whose window is in front, if any
     game_in_front: Option<GameProfile>,
@@ -242,7 +245,7 @@ fn open_studio() {
 
 fn start_session(auto: bool) {
     let a = app();
-    if a.session.is_some() || a.test.is_some() || a.check.is_some() {
+    if a.session.is_some() || a.test.is_some() || a.calibrate.is_some() || a.check.is_some() {
         return;
     }
     a.cfg = Config::load(&a.base);
@@ -374,6 +377,8 @@ fn write_status(force: bool) {
         st.device = a.device_names.first().cloned().unwrap_or_default();
     } else if a.test.is_some() {
         st.state = "aimtest".into();
+    } else if a.calibrate.is_some() {
+        st.state = "calibrate".into();
     } else if a.check.is_some() {
         st.state = "check".into();
     } else if a.cfg.auto {
@@ -469,7 +474,7 @@ fn on_timer() {
     let visible = unsafe { GetCursorInfo(&mut ci) } != 0 && (ci.flags & CURSOR_SHOWING) != 0;
     a.cur_flags = (if is_game { rec::FOCUS } else { 0 }) | (if visible { rec::CURSOR_VISIBLE } else { 0 });
 
-    if a.test.is_none() && a.check.is_none() {
+    if a.test.is_none() && a.calibrate.is_none() && a.check.is_none() {
         if is_game {
             if let Some(sess) = a.session.as_mut() {
                 sess.last_game_tick = a.tick;
@@ -588,12 +593,13 @@ fn menu(hwnd: HWND) {
             let w = wide(text);
             AppendMenuW(m, MF_STRING | if enabled { 0 } else { MF_GRAYED }, id, w.as_ptr());
         };
-        let busy = a.test.is_some() || a.check.is_some();
+        let busy = a.test.is_some() || a.calibrate.is_some() || a.check.is_some();
         add(CMD_OPEN_STUDIO, "Open Aim Lens", true);
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         add(CMD_TOGGLE_REC, if a.session.is_some() { "Stop recording" } else { "Start recording" }, !busy);
         add(CMD_CHECK, "Check mouse", a.session.is_none() && !busy);
         add(CMD_AIMTEST, "Aim test", a.session.is_none() && !busy);
+        add(CMD_CALIBRATE, "Calibrate sensitivity", a.session.is_none() && !busy);
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         add(CMD_QUIT, "Quit Aim Lens", true);
         SetMenuDefaultItem(m, CMD_OPEN_STUDIO as u32, 0);
@@ -647,6 +653,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             CMD_START_REC => start_session(false),
             CMD_STOP_REC => stop_by_hand(),
             CMD_AIMTEST => start_test(),
+            CMD_CALIBRATE => start_calibrate(),
             CMD_CHECK => start_check(),
             CMD_OPEN_STUDIO => open_studio(),
             CMD_QUIT => quit(),
@@ -697,7 +704,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         let cfg = Config::load(&base);
         let a = Box::new(App {
             hwnd: null_mut(), hinst, icon, scale, base, cfg, session: None, devices: Vec::new(), device_names: Vec::new(),
-            qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, check: None,
+            qpc_freq: freq.max(1), cur_flags: 0, tick: 0, last_status: String::new(), test: None, calibrate: None, check: None,
             game_in_front: None, open_game: String::new(), paused: false, front_tick: 0, recent: Vec::new(), front: (String::new(), String::new()), taskbar_msg: { let m = wide("TaskbarCreated"); RegisterWindowMessageW(m.as_ptr()) },
         });
         APP = Box::into_raw(a);
@@ -718,6 +725,7 @@ pub fn run(base: PathBuf, open_window: bool) {
         };
         RegisterClassExW(&wc);
         register_test_class(hinst);
+        register_calibrate_class(hinst);
         register_check_class(hinst);
         let title = wide("Aim Lens recorder");
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 10, 10, null_mut(), null_mut(), hinst, null());
@@ -804,7 +812,7 @@ fn register_test_class(hinst: HINSTANCE) {
 
 fn start_test() {
     let a = app();
-    if a.session.is_some() || a.test.is_some() || a.check.is_some() {
+    if a.session.is_some() || a.test.is_some() || a.calibrate.is_some() || a.check.is_some() {
         return;
     }
     let cfg = Config::load(&a.base);
@@ -1180,7 +1188,7 @@ fn register_check_class(hinst: HINSTANCE) {
 
 fn start_check() {
     let a = app();
-    if a.session.is_some() || a.test.is_some() || a.check.is_some() {
+    if a.session.is_some() || a.test.is_some() || a.calibrate.is_some() || a.check.is_some() {
         return;
     }
     let c = Box::new(MouseCheck {
@@ -1326,6 +1334,472 @@ unsafe extern "system" fn check_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_CLOSE => {
             close_check();
             return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+// ---------------------------------------------------------------- calibration
+// Guided 5-stage blind adaptive narrowing (PSA-style). Runs fullscreen with
+// Raw Input, scores each blind pair automatically on accuracy, speed and flick
+// control, narrows the bracket toward the winner, and saves the result for
+// Studio to show and apply in one click.
+
+#[derive(PartialEq, Clone, Copy)]
+enum CalState {
+    Intro,
+    Playing,
+    Between,
+    Results,
+}
+
+struct CalibrationWindow {
+    hwnd: HWND,
+    w: i32,
+    h: i32,
+    ppd: f64,
+    session: CalibrationSession,
+    state: CalState,
+    yaw: f64,
+    pitch: f64,
+    target: (f64, f64),
+    spawn_qpc: i64,
+    round_start_qpc: i64,
+    n_target: u32,
+    hits: u32,
+    misses: u32,
+    times: Vec<f64>,
+    evs: Vec<Ev>,
+    rng: Rng,
+    last_paint: i64,
+    font: HFONT,
+    font_big: HFONT,
+    between_title: String,
+    between_body: String,
+    finished: Option<CalibrationRun>,
+    hit_flash: i64,
+    miss_flash: i64,
+}
+
+fn register_calibrate_class(hinst: HINSTANCE) {
+    let cls = wide("AimLensCalibrate");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(calibrate_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: app().icon,
+        hCursor: null_mut(),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: app().icon,
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
+
+fn start_calibrate() {
+    let a = app();
+    if a.session.is_some() || a.test.is_some() || a.calibrate.is_some() || a.check.is_some() {
+        return;
+    }
+    let cfg = Config::load(&a.base);
+    a.cfg = cfg.clone();
+    let game = cfg.main_game().clone();
+    let set = game.settings(cfg.dpi);
+    let (smin, smax) = game.sens_range();
+    log(&format!("sensitivity calibration started ({}, starting sens {})", game.name, fmt(game.sens)));
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let now = qpc();
+    let seed = (now as u64) ^ 0xA1E1_CAFE_1234_5678;
+    let session = CalibrationSession::new(game.id.clone(), game.name.clone(), set, smin, smax, seed);
+    let cal = Box::new(CalibrationWindow {
+        hwnd: null_mut(),
+        w,
+        h,
+        ppd: w as f64 / game.fov.clamp(40.0, 150.0),
+        session,
+        state: CalState::Intro,
+        yaw: 0.0,
+        pitch: 0.0,
+        target: (0.0, 0.0),
+        spawn_qpc: 0,
+        round_start_qpc: now,
+        n_target: 0,
+        hits: 0,
+        misses: 0,
+        times: Vec::new(),
+        evs: Vec::new(),
+        rng: Rng::new(seed.wrapping_add(1)),
+        last_paint: 0,
+        font: make_font(13.0, false, a.scale),
+        font_big: make_font(24.0, true, a.scale),
+        between_title: String::new(),
+        between_body: String::new(),
+        finished: None,
+        hit_flash: 0,
+        miss_flash: 0,
+    });
+    a.calibrate = Some(cal);
+    let cls = wide("AimLensCalibrate");
+    let title = wide("Aim Lens - sensitivity calibration");
+    unsafe {
+        let hw = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_VISIBLE, 0, 0, w, h, null_mut(), null_mut(), a.hinst, null());
+        a.calibrate.as_mut().unwrap().hwnd = hw;
+        SetForegroundWindow(hw);
+        register_mouse(hw, false);
+        let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+        ClipCursor(&rc);
+        while ShowCursor(0) >= 0 {}
+        SetCapture(hw);
+    }
+    write_status(true);
+}
+
+fn spawn_cal_target(c: &mut CalibrationWindow) {
+    let half_h = c.session.base_set.fov / 2.0;
+    let half_v = half_h * c.h as f64 / c.w as f64;
+    for attempt in 0..60 {
+        let shrink = 1.0 - attempt as f64 / 80.0;
+        let d = c.rng.range(8.0, 35.0) * shrink;
+        let a = c.rng.range(0.0, std::f64::consts::TAU);
+        let (dy, dp) = (d * a.cos(), d * a.sin());
+        let np = c.pitch + dp;
+        if dy.abs() <= 0.85 * half_h && dp.abs() <= 0.85 * half_v && np.abs() <= 30.0 {
+            c.target = (c.yaw + dy, np);
+            c.spawn_qpc = qpc();
+            return;
+        }
+    }
+    c.target = (c.yaw + 10.0, c.pitch);
+    c.spawn_qpc = qpc();
+}
+
+fn start_cal_round(c: &mut CalibrationWindow) {
+    c.n_target = 0;
+    c.hits = 0;
+    c.misses = 0;
+    c.times.clear();
+    c.evs.clear();
+    c.yaw = 0.0;
+    c.pitch = 0.0;
+    c.round_start_qpc = qpc();
+    c.state = CalState::Playing;
+    spawn_cal_target(c);
+}
+
+fn cal_raw(lparam: LPARAM) {
+    let freq = app().qpc_freq;
+    let Some(c) = app().calibrate.as_mut() else { return };
+    let Some(r) = read_raw(lparam) else { return };
+    if r.absolute {
+        return;
+    }
+    let now = qpc();
+    unsafe { SetCursorPos(c.w / 2, c.h / 2) };
+    if c.state == CalState::Playing {
+        let sens = c.session.current_round_sens();
+        let dpc = (sens * c.session.base_set.yaw).max(1e-6);
+        c.yaw += r.dx as f64 * dpc;
+        c.pitch = (c.pitch - r.dy as f64 * dpc).clamp(-85.0, 85.0);
+        let t_us = ((now - c.round_start_qpc) as i128 * 1_000_000 / freq as i128) as u64;
+        let mut flags = rec::FOCUS;
+        if r.buttons & RI_LEFT_DOWN != 0 {
+            flags |= rec::L_DOWN;
+        }
+        if r.buttons & RI_LEFT_UP != 0 {
+            flags |= rec::L_UP;
+        }
+        if r.dx != 0 || r.dy != 0 || flags != rec::FOCUS {
+            c.evs.push(Ev { t_us, dx: r.dx.clamp(-32768, 32767) as i16, dy: r.dy.clamp(-32768, 32767) as i16, flags, dev: 0 });
+        }
+        if r.buttons & RI_LEFT_DOWN != 0 {
+            let d = ((c.yaw - c.target.0).powi(2) + (c.pitch - c.target.1).powi(2)).sqrt();
+            if d <= CAL_TARGET_RADIUS_DEG {
+                c.hits += 1;
+                c.times.push((now - c.spawn_qpc) as f64 * 1000.0 / freq as f64);
+                c.n_target += 1;
+                c.hit_flash = now;
+                if c.n_target >= CAL_TARGETS_PER_ROUND {
+                    let stage_done = c.session.stage_number();
+                    let date = now_label(false);
+                    let id = now_label(true);
+                    let adv = c.session.record_round(c.hits, c.misses, &c.times, &c.evs, &date, &id);
+                    match adv {
+                        RoundAdvance::NextRoundInStage => {
+                            c.between_title = format!("Stage {} of {}  ·  Round A done", stage_done, STAGES);
+                            c.between_body = "Take a breath. Round B uses the other sensitivity in this pair (order is blind).\n\nPress Space to start Round B.".into();
+                            c.state = CalState::Between;
+                        }
+                        RoundAdvance::NextStage { next_spread_pct, .. } => {
+                            c.between_title = format!("Stage {} of {} complete", stage_done, STAGES);
+                            c.between_body = format!(
+                                "Bracket narrowed to ±{:.0}% around your better setting.\nTake a short breath, then press Space for Stage {} of {}.",
+                                next_spread_pct,
+                                stage_done + 1,
+                                STAGES
+                            );
+                            c.state = CalState::Between;
+                        }
+                        RoundAdvance::Finished(run) => {
+                            c.finished = Some(run);
+                            c.state = CalState::Results;
+                        }
+                    }
+                } else {
+                    spawn_cal_target(c);
+                }
+            } else {
+                c.misses += 1;
+                c.miss_flash = now;
+            }
+        }
+    }
+    unsafe {
+        InvalidateRect(c.hwnd, null(), 0);
+        if (now - c.last_paint) * 1000 / freq >= 4 {
+            UpdateWindow(c.hwnd);
+        }
+    }
+}
+
+fn close_calibrate() {
+    let a = app();
+    let Some(c) = a.calibrate.take() else { return };
+    unsafe {
+        ClipCursor(null());
+        while ShowCursor(1) < 0 {}
+        ReleaseCapture();
+        unregister_mouse();
+        DestroyWindow(c.hwnd);
+        DeleteObject(c.font);
+        DeleteObject(c.font_big);
+    }
+    if let Some(run) = c.finished {
+        calibrate::append_run(&a.base, run.clone());
+        let html = report::calibration_html(&run);
+        let dir = a.base.join("reports");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join(format!("calibrate-{}.html", run.id));
+        let _ = std::fs::write(&out, html);
+        log(&format!(
+            "sensitivity calibration finished ({}): recommended {} ({:.1} cm/360°)",
+            run.game_name,
+            calibrate::format_sens(run.recommended_sens),
+            run.recommended_cm360
+        ));
+        open_studio();
+    } else {
+        log("sensitivity calibration stopped before the end");
+    }
+    write_status(true);
+}
+
+fn paint_calibrate(c: &mut CalibrationWindow) {
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(c.hwnd, &mut ps);
+        let mdc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, c.w, c.h);
+        let old_bmp = SelectObject(mdc, bmp);
+        let bg = CreateSolidBrush(0x001A1715);
+        let full = RECT { left: 0, top: 0, right: c.w, bottom: c.h };
+        FillRect(mdc, &full, bg);
+        DeleteObject(bg);
+        let cx = c.w as f64 / 2.0;
+        let cy = c.h as f64 / 2.0;
+        // world grid every 10 degrees
+        let grid = CreatePen(PS_SOLID, 1, 0x002C2723);
+        let horizon = CreatePen(PS_SOLID, 1, 0x00483F38);
+        let oldp = SelectObject(mdc, grid);
+        let half_h = c.session.base_set.fov / 2.0 + 10.0;
+        let half_v = half_h * c.h as f64 / c.w as f64 + 10.0;
+        let mut g = ((c.yaw - half_h) / 10.0).floor() * 10.0;
+        while g <= c.yaw + half_h {
+            let x = (cx + (g - c.yaw) * c.ppd) as i32;
+            MoveToEx(mdc, x, 0, null_mut());
+            LineTo(mdc, x, c.h);
+            g += 10.0;
+        }
+        let mut g = ((c.pitch - half_v) / 10.0).floor() * 10.0;
+        while g <= c.pitch + half_v {
+            let y = (cy - (g - c.pitch) * c.ppd) as i32;
+            SelectObject(mdc, if g.abs() < 1e-6 { horizon } else { grid });
+            MoveToEx(mdc, 0, y, null_mut());
+            LineTo(mdc, c.w, y);
+            g += 10.0;
+        }
+        SelectObject(mdc, oldp);
+        DeleteObject(grid);
+        DeleteObject(horizon);
+        SetBkMode(mdc, TRANSPARENT as i32);
+        let freq = app().qpc_freq;
+        let now = qpc();
+
+        if c.state == CalState::Playing {
+            let tx = cx + (c.target.0 - c.yaw) * c.ppd;
+            let ty = cy - (c.target.1 - c.pitch) * c.ppd;
+            let rad = CAL_TARGET_RADIUS_DEG * c.ppd;
+            let fill = CreateSolidBrush(0x003072F4);
+            let ring = CreatePen(PS_SOLID, 2, 0x00FFFFFF);
+            let ob = SelectObject(mdc, fill);
+            let op = SelectObject(mdc, ring);
+            Ellipse(mdc, (tx - rad) as i32, (ty - rad) as i32, (tx + rad) as i32, (ty + rad) as i32);
+            SelectObject(mdc, ob);
+            SelectObject(mdc, op);
+            DeleteObject(fill);
+            DeleteObject(ring);
+
+            SelectObject(mdc, c.font);
+            SetTextColor(mdc, 0x00DDDDDD);
+            let mut rc = RECT { left: 24, top: 18, right: c.w - 24, bottom: 80 };
+            draw_text(
+                mdc,
+                &format!(
+                    "Stage {} of {} (±{:.0}%)  ·  Round {}  ·  target {} of {}  ·  hits {}  ·  misses {}  ·  Esc to stop",
+                    c.session.stage_number(),
+                    STAGES,
+                    c.session.current_spread_pct(),
+                    c.session.round_letter(),
+                    c.n_target + 1,
+                    CAL_TARGETS_PER_ROUND,
+                    c.hits,
+                    c.misses
+                ),
+                &mut rc,
+                DT_LEFT,
+            );
+        }
+
+        // crosshair: green, white flash on hit, red flash on miss
+        let col = if (now - c.hit_flash) * 1000 / freq < 120 {
+            0x00FFFFFF
+        } else if (now - c.miss_flash) * 1000 / freq < 100 {
+            0x004848F0
+        } else {
+            0x0076E600
+        };
+        let cp = CreatePen(PS_SOLID, 2, col);
+        let op = SelectObject(mdc, cp);
+        let (ix, iy) = (cx as i32, cy as i32);
+        for (x1, y1, x2, y2) in [(ix - 11, iy, ix - 4, iy), (ix + 4, iy, ix + 11, iy), (ix, iy - 11, ix, iy - 4), (ix, iy + 4, ix, iy + 11)] {
+            MoveToEx(mdc, x1, y1, null_mut());
+            LineTo(mdc, x2, y2);
+        }
+        SelectObject(mdc, op);
+        DeleteObject(cp);
+
+        let panel = |title: &str, body: &str| {
+            SelectObject(mdc, c.font_big);
+            SetTextColor(mdc, 0x00FFFFFF);
+            let mut rc = RECT { left: c.w / 6, top: c.h / 6, right: c.w * 5 / 6, bottom: c.h / 6 + 80 };
+            draw_text(mdc, title, &mut rc, DT_CENTER | DT_WORDBREAK);
+            SelectObject(mdc, c.font);
+            SetTextColor(mdc, 0x00DDDDDD);
+            let mut rc = RECT { left: c.w / 6, top: c.h / 6 + 90, right: c.w * 5 / 6, bottom: c.h };
+            draw_text(mdc, body, &mut rc, DT_CENTER | DT_WORDBREAK);
+        };
+        match c.state {
+            CalState::Intro => {
+                let cm = games::cm_per_360(c.session.base_set.dpi, c.session.start_sens, c.session.base_set.yaw);
+                panel(
+                    "Sensitivity calibration",
+                    &format!(
+                        "{}  ·  starting at {} ({:.1} cm/360°)\n\n{} blind stages, 2 short rounds of {} targets per stage (~2 minutes total).\nEach stage tests a lower and a higher sensitivity in random order, scores accuracy, speed and flick control automatically, and narrows in on your best sensitivity.\n\nRun this outside the game. Press Space to begin, Esc to stop.",
+                        c.session.game_name,
+                        calibrate::format_sens(c.session.start_sens),
+                        cm,
+                        STAGES,
+                        CAL_TARGETS_PER_ROUND
+                    ),
+                );
+            }
+            CalState::Between => panel(&c.between_title, &c.between_body),
+            CalState::Results => {
+                if let Some(run) = &c.finished {
+                    let mut body = format!(
+                        "{}\nConfidence: {}\n\n",
+                        run.verdict,
+                        run.confidence.label()
+                    );
+                    for s in &run.stages {
+                        let mark_lo = if s.winner == StageWinner::Low { "*" } else { " " };
+                        let mark_hi = if s.winner == StageWinner::High { "*" } else { " " };
+                        body += &format!(
+                            "Stage {} (±{:.0}%):  {}low {} ({:.0}%, {:.0} ms)   vs   {}high {} ({:.0}%, {:.0} ms)   ->   {}\n",
+                            s.stage,
+                            s.spread_pct,
+                            mark_lo,
+                            calibrate::format_sens(s.low.sens),
+                            s.low.accuracy_pct,
+                            s.low.avg_ms,
+                            mark_hi,
+                            calibrate::format_sens(s.high.sens),
+                            s.high.accuracy_pct,
+                            s.high.avg_ms,
+                            calibrate::format_sens(s.next_center_sens)
+                        );
+                    }
+                    body += "\nPress Esc to close and open Aim Lens to see the convergence chart or apply this sensitivity in one click.";
+                    panel(
+                        &format!("Recommended: {}  ({:.1} cm/360°)", calibrate::format_sens(run.recommended_sens), run.recommended_cm360),
+                        &body,
+                    );
+                }
+            }
+            CalState::Playing => {}
+        }
+        BitBlt(hdc, 0, 0, c.w, c.h, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+        EndPaint(c.hwnd, &ps);
+        c.last_paint = qpc();
+    }
+}
+
+unsafe extern "system" fn calibrate_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if APP.is_null() || app().calibrate.is_none() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    match msg {
+        WM_INPUT => {
+            cal_raw(lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_PAINT => {
+            if let Some(c) = app().calibrate.as_mut() {
+                paint_calibrate(c);
+            }
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_KEYDOWN => {
+            let key = wp as u16;
+            if key == VK_ESCAPE {
+                close_calibrate();
+                return 0;
+            }
+            if key == VK_SPACE {
+                if let Some(c) = app().calibrate.as_mut() {
+                    if matches!(c.state, CalState::Intro | CalState::Between) {
+                        start_cal_round(c);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                return 0;
+            }
+        }
+        WM_ACTIVATE => {
+            if (wp & 0xFFFF) != 0 {
+                if let Some(c) = app().calibrate.as_ref() {
+                    let rc = RECT { left: 0, top: 0, right: c.w, bottom: c.h };
+                    ClipCursor(&rc);
+                }
+            }
         }
         _ => {}
     }

@@ -99,6 +99,9 @@ Compare     up to 6 sessions overlaid: where flicks first stop, time to settle,
 Trends      every session in order, with sensitivity and game changes marked.
 Aim tests   real hits and misses at your main game's sensitivity, 15% lower and
             15% higher.
+Calibrate   5-stage blind sensitivity finder (±35% down to ±5%) that scores
+            accuracy, speed and overshoot automatically, shows the convergence
+            chart and lets you apply the recommended sensitivity in one click.
 Mouse       the real report rate of your mouse (Check mouse) and past checks.
 Settings    mouse DPI, the main game, auto-record, "Start Aim Lens with Windows",
             and the games list: for each game a switch, its sensitivity, ADS
@@ -125,7 +128,7 @@ It never opens or reads the game, injects nothing, draws nothing over the game,
 installs no hooks or drivers, sends no input and needs no administrator rights.
 The window reads only Aim Lens's own files. Only each game's maker can say for
 certain what its anti-cheat accepts. Valorant's Vanguard is the strictest; Aim
-Lens does nothing it should object to, but it hasn't been tried with it. Don't run the Aim test or Check mouse while the game
+Lens does nothing it should object to, but it hasn't been tried with it. Don't run the Aim test, Calibrate or Check mouse while the game
 is open.
 
 What it can't do
@@ -145,7 +148,7 @@ aimlens.ini                 settings
 aimlens.log                 the log
 sessions\*.aimrec           recordings; *.json next to them = saved results, names, notes
 reports\*.html              printable reports (the Full report button)
-mousecheck.txt, mousecheck_history.csv, aimtest_history.csv, status.json
+mousecheck.txt, mousecheck_history.csv, aimtest_history.csv, calibration_history.json, status.json
 
 Source code: the Aim-lens repository on GitHub. Build with Rust: cargo build --release
 (Windows target: x86_64-pc-windows-gnu or msvc).

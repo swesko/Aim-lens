@@ -9,6 +9,7 @@ mod theme;
 #[allow(dead_code)]
 mod widgets;
 
+use aimlens::calibrate::{self, CalibrationRun};
 use aimlens::store::{self, Config, SessionData, SessionEntry, Status};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ pub enum Tab {
     Compare,
     Trends,
     AimTests,
+    Calibrate,
     Mouse,
     Settings,
     Log,
@@ -49,6 +51,8 @@ pub struct Studio {
     pub sessions: Vec<SessionEntry>,
     pub current: Option<String>,
     pub compare: BTreeSet<String>,
+    pub calibrations: Vec<CalibrationRun>,
+    pub selected_cal: Option<String>,
     pub tab: Tab,
     pub status: Option<Status>,
     pub last_poll: f64,
@@ -90,6 +94,8 @@ impl Studio {
             sessions: Vec::new(),
             current: None,
             compare: BTreeSet::new(),
+            calibrations: Vec::new(),
+            selected_cal: None,
             tab: Tab::Overview,
             status: None,
             last_poll: 0.0,
@@ -128,6 +134,10 @@ impl Studio {
         self.mouse_check = store::read_mouse_check(&self.base);
         self.mousecheck_history = store::read_csv(&self.base.join("mousecheck_history.csv"));
         self.aimtest_history = store::read_csv(&self.base.join("aimtest_history.csv"));
+        self.calibrations = calibrate::load_history(&self.base);
+        if self.selected_cal.as_ref().map(|id| !self.calibrations.iter().any(|r| &r.id == id)).unwrap_or(true) {
+            self.selected_cal = self.calibrations.last().map(|r| r.id.clone());
+        }
         self.log_lines = store::read_log(&self.base, 2000);
     }
 
@@ -221,6 +231,16 @@ impl Studio {
                     self.toast("That recording had too little movement, so it wasn't kept.");
                 }
                 self.analyse_stale();
+            }
+            // a sensitivity calibration just ended: jump straight to its result
+            if before.as_deref() == Some("calibrate") && after.as_deref() != Some("calibrate") {
+                let prev_len = self.calibrations.len();
+                self.reload();
+                if self.calibrations.len() > prev_len {
+                    self.selected_cal = self.calibrations.last().map(|r| r.id.clone());
+                    self.tab = Tab::Calibrate;
+                    self.toast("Sensitivity calibration complete.");
+                }
             }
             if self.tab == Tab::Log {
                 self.log_lines = store::read_log(&self.base, 2000);
@@ -393,6 +413,13 @@ fn make_demo_home() -> PathBuf {
         store::write_mouse_check(&home, 1000.0, 99.2, 0.0, 0, "2026-12-22 17:20");
         store::append_csv(&home.join("aimtest_history.csv"), &["2026-12-21 18:00".into(), "4.25".into(), "2.10".into(), "1.95".into(), "1.70".into(), "0.85:25:3:520:12".into(), "1.00:25:5:540:20".into(), "1.15:25:8:560:31".into()]);
         store::append_csv(&home.join("aimtest_history.csv"), &["2026-12-22 18:00".into(), "4.25".into(), "2.25".into(), "2.05".into(), "1.80".into(), "0.85:25:2:500:10".into(), "1.00:25:4:520:18".into(), "1.15:25:7:540:28".into()]);
+        calibrate::save_history(
+            &home,
+            &[
+                calibrate::demo_run("2026-12-21_19-10", "2026-12-21 19:10", "cod", "Call of Duty", 1600.0, 0.0066, 5.0, 3.35, true),
+                calibrate::demo_run("2026-12-23_20-45", "2026-12-23 20:45", "valorant", "Valorant", 1600.0, 0.07, 0.30, 0.22, false),
+            ],
+        );
         store::log(&home, "demo", "demo folder made");
     }
     home

@@ -2,6 +2,7 @@
 //! (AimLensStudio.exe).
 
 pub mod analysis;
+pub mod calibrate;
 pub mod files;
 pub mod games;
 pub mod rec;
