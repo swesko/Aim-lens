@@ -1583,14 +1583,12 @@ fn mouse(st: &mut Studio, ui: &mut Ui) {
     }
     if let Some(on) = st.pointer_precision {
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            pill(ui, if on { "Enhance pointer precision: on" } else { "Enhance pointer precision: off" }, if on { WARN } else { GOOD });
-            ui.label(small(if on {
-                "Windows speeds the pointer up when you move fast. Most shooters ignore this, but a game that doesn't will feel uneven. Turn it off in Windows' mouse settings, under pointer options."
-            } else {
-                "Windows doesn't change your mouse speed."
-            }));
-        });
+        ui.horizontal(|ui| pill(ui, if on { "Enhance pointer precision: on" } else { "Enhance pointer precision: off" }, if on { WARN } else { GOOD }));
+        ui.label(small(if on {
+            "Windows speeds the pointer up when you move fast. Most shooters ignore this, but a game that doesn't will feel uneven. Turn it off in Windows' mouse settings, under pointer options."
+        } else {
+            "Windows doesn't change your mouse speed."
+        }));
     }
     let rows = &st.mousecheck_history;
     if !rows.is_empty() {
