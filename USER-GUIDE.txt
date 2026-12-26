@@ -1,5 +1,5 @@
-Aim Lens 2.3.1
-============
+Aim Lens 2.3.2
+==============
 
 Two files that go in the same folder:
 
