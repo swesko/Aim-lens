@@ -10,7 +10,7 @@ use aimlens::report;
 use aimlens::store::{self, cm_per_360, SessionData, SessionEntry};
 use egui::{vec2, Align, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 
-use aimlens::store::cmd::{AIMTEST as CMD_AIMTEST, CALIBRATE as CMD_CALIBRATE, CHECK as CMD_CHECK, START_REC as CMD_START, STOP_REC as CMD_STOP};
+use aimlens::store::cmd::{AIMTEST as CMD_AIMTEST, CALIBRATE as CMD_CALIBRATE, CALIBRATE_ADS as CMD_CALIBRATE_ADS, CHECK as CMD_CHECK, START_REC as CMD_START, STOP_REC as CMD_STOP};
 
 const LANDING_LABELS: [&str; 7] = ["far\nshort", "short", "a bit\nshort", "on\ntarget", "a bit\npast", "past", "far\npast"];
 const CTX_LABELS: [&str; 4] = ["stopped", "following", "still\nflicking", "correcting"];
@@ -1215,8 +1215,12 @@ fn apply_calibration(st: &mut Studio, run: &CalibrationRun) {
         return;
     };
     let name = st.cfg.games[i].name.clone();
-    let sens = run.sens_at(st.cfg.dpi);
-    st.cfg.games[i].sens = sens;
+    let sens = run.sens_at(st.cfg.dpi, st.cfg.games[i].sens);
+    if run.ads {
+        st.cfg.games[i].ads = sens;
+    } else {
+        st.cfg.games[i].sens = sens;
+    }
     st.cfg.save(&st.base);
     st.cfg_dirty_at = None;
     calibrate::mark_applied(&st.base, &run.id);
@@ -1224,20 +1228,25 @@ fn apply_calibration(st: &mut Studio, run: &CalibrationRun) {
     store::log(
         &st.base,
         "window",
-        &format!("applied calibrated sensitivity {} ({:.1} cm/360°) to {}", format_sens(sens), run.recommended_cm360, name),
+        &format!("applied calibrated {} {} ({:.1} cm/360°) to {}", run.what(), run.fmt(sens), run.recommended_cm360, name),
     );
-    st.toast(&format!("Aim Lens now uses {} for {}. Set the same value in the game too.", format_sens(sens), name));
+    st.toast(&format!("Aim Lens now uses {} {} for {}. Set the same value in the game too.", run.what(), run.fmt(sens), name));
 }
 
 /// The average of several days, which is worth more than any single run.
 fn consensus_card(st: &mut Studio, ui: &mut Ui, run: &CalibrationRun, c: &calibrate::Consensus) {
     let Some(i) = st.cfg.games.iter().position(|g| g.id == run.game_id) else { return };
-    let (name, yaw, now_sens) = (st.cfg.games[i].name.clone(), st.cfg.games[i].yaw, st.cfg.games[i].sens);
-    let sens = calibrate::round_sens(cm_per_360(st.cfg.dpi, 1.0, yaw) / c.cm360);
+    let g = &st.cfg.games[i];
+    let (name, yaw) = (g.name.clone(), g.yaw);
+    let (now_sens, sens) = if run.ads {
+        (g.ads, calibrate::round_ads(cm_per_360(st.cfg.dpi, g.sens * run.ads_factor, yaw) / c.cm360))
+    } else {
+        (g.sens, calibrate::round_sens(cm_per_360(st.cfg.dpi, 1.0, yaw) / c.cm360))
+    };
     let mut apply = false;
-    card(ui, &format!("{} days together: {}", c.days, name), "One value per day, from the last 5 days with a run. This is more reliable than any single run.", |ui| {
+    card(ui, &format!("{} days together: {} {}", c.days, name, run.what()), "One value per day, from the last 5 days with a run. This is more reliable than any single run.", |ui| {
         ui.columns(3, |k| {
-            kpi(&mut k[0], "Average", &format_sens(sens), &format!("{:.1} cm for a full turn, at {:.0} DPI", c.cm360, st.cfg.dpi), None);
+            kpi(&mut k[0], "Average", &run.fmt(sens), &format!("{:.1} cm for a full turn, at {:.0} DPI", c.cm360, st.cfg.dpi), None);
             kpi(&mut k[1], "Lowest to highest day", &format!("{:.1} to {:.1} cm", c.lo, c.hi), "for a full turn", None);
             let (word, note, col) = if c.solid() {
                 ("Yes", "good enough to switch to", GOOD)
@@ -1252,17 +1261,21 @@ fn consensus_card(st: &mut Studio, ui: &mut Ui, run: &CalibrationRun, c: &calibr
             ui.add_space(6.0);
             if (now_sens - sens).abs() < 1e-3 {
                 pill(ui, "Aim Lens uses this average", GOOD);
-            } else if ui.button(format!("Apply {} to {}", format_sens(sens), name)).on_hover_text("Changes the sensitivity in Aim Lens's settings only. Set the same value in the game yourself.").clicked() {
+            } else if ui.button(format!("Apply {} to {}", run.fmt(sens), name)).on_hover_text("Changes Aim Lens's settings only. Set the same value in the game yourself.").clicked() {
                 apply = true;
             }
         }
     });
     if apply {
-        st.cfg.games[i].sens = sens;
+        if run.ads {
+            st.cfg.games[i].ads = sens;
+        } else {
+            st.cfg.games[i].sens = sens;
+        }
         st.cfg.save(&st.base);
         st.cfg_dirty_at = None;
-        store::log(&st.base, "window", &format!("applied the average of {} calibration days, {} ({:.1} cm/360°), to {}", c.days, format_sens(sens), c.cm360, name));
-        st.toast(&format!("Aim Lens now uses {} for {}. Set the same value in the game too.", format_sens(sens), name));
+        store::log(&st.base, "window", &format!("applied the average of {} calibration days, {} {} ({:.1} cm/360°), to {}", c.days, run.what(), run.fmt(sens), c.cm360, name));
+        st.toast(&format!("Aim Lens now uses {} {} for {}. Set the same value in the game too.", run.what(), run.fmt(sens), name));
     }
 }
 
@@ -1295,8 +1308,23 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
             {
                 st.send(CMD_CALIBRATE);
             }
+            // only Call of Duty's zoom is known well enough
+            if main_game.id == "cod"
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Calibrate aiming down sights"))
+                    .on_hover_text("The same test with the right mouse button held and the view zoomed in. It finds your ADS Sensitivity Multiplier.")
+                    .clicked()
+            {
+                st.send(CMD_CALIBRATE_ADS);
+            }
         });
     });
+    if main_game.id == "cod" {
+        ui.label(small(format!(
+            "Aiming down sights has its own test, for the ADS Sensitivity Multiplier (now {:.2}). Do it once your normal sensitivity is settled. It fits the game's default options: ADS Sensitivity Type \"Relative\" and Monitor Distance Coefficient 1.33.",
+            main_game.ads
+        )));
+    }
     ui.label(small(format!(
         "Guided {}–stage blind finder for {} (current: {} · {:.1} cm/360° at {:.0} DPI). Starts ±35% around your sensitivity and narrows to ±5% automatically using accuracy, speed and flick control. Change the main game under Settings.",
         STAGES,
@@ -1337,8 +1365,9 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
         .cfg
         .game(&run.game_id)
         .or_else(|| st.cfg.games.iter().find(|g| g.name.eq_ignore_ascii_case(&run.game_name)))
-        .map(|g| g.sens);
-    let already_matches = current_game_sens.map(|s| (s - run.sens_at(st.cfg.dpi)).abs() < 1e-3).unwrap_or(false);
+        .map(|g| (if run.ads { g.ads } else { g.sens }, run.sens_at(st.cfg.dpi, g.sens)));
+    let apply_value = current_game_sens.map_or(run.recommended_sens, |s| s.1);
+    let already_matches = current_game_sens.is_some_and(|(is, want)| (is - want).abs() < 1e-3);
 
     // Top bar for the selected run: selector + Full report + Apply button.
     let mut apply_run: Option<CalibrationRun> = None;
@@ -1346,10 +1375,10 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
     ui.horizontal(|ui| {
         if st.calibrations.len() > 1 {
             ui.label(small("Run:"));
-            let cur_label = format!("{} · {} -> {}", run.date, run.game_name, format_sens(run.recommended_sens));
-            egui::ComboBox::from_id_salt("cal-select").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
+            let cur_label = format!("{} · {} {} -> {}", run.date, run.game_name, run.what(), run.fmt(run.recommended_sens));
+            egui::ComboBox::from_id_salt("cal-select").selected_text(cur_label).width(380.0).show_ui(ui, |ui| {
                 for r in st.calibrations.iter().rev() {
-                    let lbl = format!("{} · {} ({} -> {})", r.date, r.game_name, format_sens(r.start_sens), format_sens(r.recommended_sens));
+                    let lbl = format!("{} · {} {} ({} -> {})", r.date, r.game_name, r.what(), r.fmt(r.start_sens), r.fmt(r.recommended_sens));
                     if ui.selectable_label(r.id == selected_id, lbl).clicked() {
                         st.selected_cal = Some(r.id.clone());
                     }
@@ -1362,8 +1391,8 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
             if already_matches {
                 pill(ui, &format!("Applied to {}", run.game_name), GOOD);
             } else if ui
-                .add(egui::Button::new(RichText::new(format!("Apply {} to {}", format_sens(run.sens_at(st.cfg.dpi)), run.game_name)).color(INK)).fill(hex(0x1f3f66)))
-                .on_hover_text("Changes the sensitivity in Aim Lens's settings only. Set the same value in the game yourself.")
+                .add(egui::Button::new(RichText::new(format!("Apply {} to {}", run.fmt(apply_value), run.game_name)).color(INK)).fill(hex(0x1f3f66)))
+                .on_hover_text("Changes Aim Lens's settings only. Set the same value in the game yourself.")
                 .clicked()
             {
                 apply_run = Some(run.clone());
@@ -1379,7 +1408,7 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
         ui.label(small(format!("This run was done at {:.0} DPI. Your DPI is {:.0} now, so the value to apply is converted to keep the same feel.", run.dpi, st.cfg.dpi)));
         ui.add_space(8.0);
     }
-    if let Some(c) = calibrate::consensus(&st.calibrations, &run.game_id) {
+    if let Some(c) = calibrate::consensus(&st.calibrations, &run.game_id, run.ads) {
         consensus_card(st, ui, &run, &c);
         ui.add_space(10.0);
     }
@@ -1391,9 +1420,9 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
         0.0
     };
     let delta_note = if pct.abs() < 0.5 {
-        format!("matches starting {}", format_sens(run.start_sens))
+        format!("matches starting {}", run.fmt(run.start_sens))
     } else {
-        format!("{:+.0}% vs starting {}", pct, format_sens(run.start_sens))
+        format!("{:+.0}% vs starting {}", pct, run.fmt(run.start_sens))
     };
     let conf_col = match run.confidence {
         Confidence::High => GOOD,
@@ -1407,8 +1436,8 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
         .unwrap_or((0.0, 0.0));
 
     ui.columns(4, |cols| {
-        kpi(&mut cols[0], "Recommended sensitivity", &format_sens(run.recommended_sens), &delta_note, Some(S1));
-        kpi(&mut cols[1], "Turn distance", &format!("{:.1} cm", run.recommended_cm360), &format!("per 360° (was {:.1} cm)", run.start_cm360), None);
+        kpi(&mut cols[0], &format!("Recommended {}", run.what()), &run.fmt(run.recommended_sens), &delta_note, Some(S1));
+        kpi(&mut cols[1], "Turn distance", &format!("{:.1} cm", run.recommended_cm360), &format!("per 360°{} (was {:.1} cm)", if run.ads { " in ADS" } else { "" }, run.start_cm360), None);
         kpi(&mut cols[2], "Confidence", run.confidence.label(), "High needs 3 runs that agree", Some(conf_col));
         kpi(&mut cols[3], "Final stage accuracy", &format!("{:.0}%", final_acc), &format!("avg {:.0} ms per target", final_ms), None);
     });
@@ -1419,7 +1448,7 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
 
     // Convergence chart
     if !run.stages.is_empty() {
-        card(ui, "How the sensitivity narrowed", "Solid blue = running center after each stage; dashed lines = lower and higher sensitivity tested in each stage", |ui| {
+        card(ui, &format!("How the {} narrowed", run.what()), "Solid blue = running center after each stage; dashed lines = lower and higher setting tested in each stage", |ui| {
             let mut center_pts = vec![[0.0, run.start_sens]];
             let mut hi_pts = Vec::new();
             let mut lo_pts = Vec::new();
@@ -1434,7 +1463,7 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
                 ui,
                 "cal-conv",
                 vec![
-                    Series::new("Center sensitivity", S1, center_pts).points(),
+                    Series::new("Center", S1, center_pts).points(),
                     Series::new("Higher tested", WARN, hi_pts).dashed().points(),
                     Series::new("Lower tested", GOOD, lo_pts).dashed().points(),
                 ],
@@ -1474,7 +1503,7 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
                     ui.label(format!("±{:.0}%", s.spread_pct));
                     let lo_txt = format!(
                         "{}  ·  {:.0}%  ·  {:.0} ms  ·  {:.0}% past  ·  score {:.2}",
-                        format_sens(s.low.sens),
+                        run.fmt(s.low.sens),
                         s.low.accuracy_pct,
                         s.low.avg_ms,
                         s.low.over_pct,
@@ -1482,7 +1511,7 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
                     );
                     let hi_txt = format!(
                         "{}  ·  {:.0}%  ·  {:.0} ms  ·  {:.0}% past  ·  score {:.2}",
-                        format_sens(s.high.sens),
+                        run.fmt(s.high.sens),
                         s.high.accuracy_pct,
                         s.high.avg_ms,
                         s.high.over_pct,
@@ -1491,7 +1520,7 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
                     ui.label(RichText::new(lo_txt).color(if s.winner == StageWinner::Low { GOOD } else { INK }));
                     ui.label(RichText::new(hi_txt).color(if s.winner == StageWinner::High { GOOD } else { INK }));
                     ui.label(s.winner.label());
-                    ui.label(RichText::new(format_sens(s.next_center_sens)).font(bold(13.5)).color(S1));
+                    ui.label(RichText::new(run.fmt(s.next_center_sens)).font(bold(13.5)).color(S1));
                     ui.end_row();
                 }
             });
@@ -1500,9 +1529,9 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
     }
 
     // History table
-    card(ui, "Calibration history", "All completed runs. Click View to inspect a run or Apply to copy its sensitivity into Settings.", |ui| {
+    card(ui, "Calibration history", "All completed runs. Click View to inspect a run or Apply to copy its value into Settings.", |ui| {
         egui::Grid::new("cal-hist").striped(true).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
-            for h in ["Date", "Game", "Started", "Recommended", "Turn distance", "Confidence", "Status", ""] {
+            for h in ["Date", "Game", "For", "Started", "Recommended", "Turn distance", "Confidence", "Status", ""] {
                 ui.label(RichText::new(h).color(INK2).size(12.5));
             }
             ui.end_row();
@@ -1510,8 +1539,9 @@ fn calibrate_page(st: &mut Studio, ui: &mut Ui) {
                 let is_sel = r.id == selected_id;
                 ui.label(RichText::new(&r.date).color(if is_sel { S1 } else { INK }));
                 ui.label(&r.game_name);
-                ui.label(format_sens(r.start_sens));
-                ui.label(RichText::new(format_sens(r.recommended_sens)).font(bold(13.5)));
+                ui.label(if r.ads { "ADS multiplier" } else { "Sensitivity" });
+                ui.label(r.fmt(r.start_sens));
+                ui.label(RichText::new(r.fmt(r.recommended_sens)).font(bold(13.5)));
                 ui.label(format!("{:.1} cm/360°", r.recommended_cm360));
                 let cc = match r.confidence {
                     Confidence::High => GOOD,

@@ -1,4 +1,4 @@
-Aim Lens 2.5.0
+Aim Lens 2.6.0
 ==============
 
 To install or update: double-click AimLens-Setup.exe. It finds the folder Aim
@@ -109,6 +109,11 @@ Calibrate   5-stage blind sensitivity finder (±35% down to ±5%) that scores
             Run it on 3 different days. One run can be 10 to 15% off by luck.
             From 2 days on, the page shows their average, and says whether the
             days agree well enough to switch.
+            "Calibrate aiming down sights" (Call of Duty) is the same test with
+            the right mouse button held and the view zoomed in. It finds your ADS
+            Sensitivity Multiplier. Do it once your normal sensitivity is settled.
+            It fits the game's default options: ADS Sensitivity Type "Relative"
+            and Monitor Distance Coefficient 1.33.
 Mouse       the real report rate of your mouse (Check mouse) and past checks.
 Settings    mouse DPI, the main game, auto-record, "Start Aim Lens with Windows",
             and the games list: for each game a switch, its sensitivity, ADS

@@ -444,12 +444,12 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
     h += &format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Sensitivity calibration</title><style>{CSS}</style></head><body><main>"
     );
-    h += "<h1>Sensitivity calibration</h1>";
+    h += if run.ads { "<h1>Aim-down-sights calibration</h1>" } else { "<h1>Sensitivity calibration</h1>" };
     h += &format!(
         "<p class=\"sub\">{} · {} · started at {} ({:.1} cm/360°) at {:.0} DPI · {} blind stages</p>",
         esc(&run.date),
         esc(&run.game_name),
-        format_sens(run.start_sens),
+        run.fmt(run.start_sens),
         run.start_cm360,
         run.dpi,
         run.stages.len()
@@ -461,9 +461,9 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
         0.0
     };
     let delta_note = if pct.abs() < 0.5 {
-        "same as starting sensitivity".to_string()
+        format!("same as starting {}", run.what())
     } else {
-        format!("{:+.0}% vs starting {}", pct, format_sens(run.start_sens))
+        format!("{:+.0}% vs starting {}", pct, run.fmt(run.start_sens))
     };
     let badge_cls = match run.confidence {
         Confidence::High => "b-good",
@@ -473,13 +473,16 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
 
     h += "<div class=\"tiles\">";
     h += &format!(
-        "<div class=\"tile\"><div class=\"k\">Recommended sensitivity</div><div class=\"v\">{}</div><div class=\"n\">{}</div></div>",
-        format_sens(run.recommended_sens),
+        "<div class=\"tile\"><div class=\"k\">Recommended {}</div><div class=\"v\">{}</div><div class=\"n\">{}</div></div>",
+        run.what(),
+        run.fmt(run.recommended_sens),
         esc(&delta_note)
     );
     h += &format!(
-        "<div class=\"tile\"><div class=\"k\">Turn distance</div><div class=\"v\">{:.1} cm</div><div class=\"n\">per 360° (was {:.1} cm)</div></div>",
-        run.recommended_cm360, run.start_cm360
+        "<div class=\"tile\"><div class=\"k\">Turn distance</div><div class=\"v\">{:.1} cm</div><div class=\"n\">per 360°{} (was {:.1} cm)</div></div>",
+        run.recommended_cm360,
+        if run.ads { " in ADS" } else { "" },
+        run.start_cm360
     );
     h += &format!(
         "<div class=\"tile\"><div class=\"k\">Confidence</div><div class=\"v\">{}</div><div class=\"n\">High needs 3 runs that agree</div></div>",
@@ -488,7 +491,7 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
     h += "</div>";
 
     h += &format!(
-        "<div class=\"card\"><div class=\"find\"><span class=\"badge {}\">{} confidence</span><div><h3>{}</h3><p>Each stage paired a lower and a higher sensitivity in blind order and scored them on accuracy, time per target and flick control (overshoot/undershoot).</p></div></div></div>",
+        "<div class=\"card\"><div class=\"find\"><span class=\"badge {}\">{} confidence</span><div><h3>{}</h3><p>Each stage paired a lower and a higher setting in blind order and scored them on accuracy, time per target and flick control (overshoot/undershoot).</p></div></div></div>",
         badge_cls,
         run.confidence.label(),
         esc(&run.verdict)
@@ -518,7 +521,7 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
             let v = ymin + span * (i as f64 / 4.0);
             let y = y_at(v);
             svg += &format!(r#"<line x1="{l}" x2="{}" y1="{y:.1}" y2="{y:.1}" stroke="var(--grid)"/>"#, w - r);
-            svg += &format!(r#"<text x="{}" y="{:.1}" text-anchor="end">{}</text>"#, l - 8.0, y + 4.0, format_sens(v));
+            svg += &format!(r#"<text x="{}" y="{:.1}" text-anchor="end">{}</text>"#, l - 8.0, y + 4.0, run.fmt(v));
         }
         // Bracket band polygon (low..high per stage)
         let mut hi_pts = Vec::new();
@@ -552,7 +555,7 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
         }
         svg += "</svg>";
 
-        h += "<div class=\"card\"><b>How the sensitivity narrowed</b><p class=\"explain\">Shaded band = low and high tested in each stage; blue line = running center after each stage.</p>";
+        h += "<div class=\"card\"><b>How it narrowed</b><p class=\"explain\">Shaded band = low and high tested in each stage; blue line = running center after each stage.</p>";
         h += &svg;
         h += "</div>";
     }
@@ -562,7 +565,7 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
         let lo_txt = format!(
             "{}{} ({:.0}%, {:.0} ms, {:.0}% past, score {:.2})",
             if s.winner == StageWinner::Low { "★ " } else { "" },
-            format_sens(s.low.sens),
+            run.fmt(s.low.sens),
             s.low.accuracy_pct,
             s.low.avg_ms,
             s.low.over_pct,
@@ -571,7 +574,7 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
         let hi_txt = format!(
             "{}{} ({:.0}%, {:.0} ms, {:.0}% past, score {:.2})",
             if s.winner == StageWinner::High { "★ " } else { "" },
-            format_sens(s.high.sens),
+            run.fmt(s.high.sens),
             s.high.accuracy_pct,
             s.high.avg_ms,
             s.high.over_pct,
@@ -584,15 +587,24 @@ pub fn calibration_html(run: &CalibrationRun) -> String {
             esc(&lo_txt),
             esc(&hi_txt),
             s.winner.label(),
-            format_sens(s.next_center_sens)
+            run.fmt(s.next_center_sens)
         );
     }
     h += "</table></div>";
 
-    h += &format!(
-        "<div class=\"card\"><p class=\"note\">The calibration turns the view the same way {} does for your sensitivity and field of view, then narrows in on the setting where you combine accuracy, speed and flick control best. Set the recommended sensitivity in the game as well as in Aim Lens, and try it for a few sessions to let muscle memory settle.</p></div>",
-        esc(&run.game_name)
-    );
+    if run.ads {
+        h += &format!(
+            "<div class=\"card\"><p class=\"note\">The view was zoomed in {:.2}x and turned the way {} does while aiming down sights with its default options: ADS Sensitivity Type Relative and Monitor Distance Coefficient 1.33. With other options this multiplier doesn't carry over. It was done at sensitivity {}: if you change that, use Apply in Aim Lens, which converts the multiplier.</p></div>",
+            crate::calibrate::ADS_ZOOM,
+            esc(&run.game_name),
+            format_sens(run.hip_sens)
+        );
+    } else {
+        h += &format!(
+            "<div class=\"card\"><p class=\"note\">The calibration turns the view the same way {} does for your sensitivity and field of view, then narrows in on the setting where you combine accuracy, speed and flick control best. Set the recommended sensitivity in the game as well as in Aim Lens, and try it for a few sessions to let muscle memory settle.</p></div>",
+            esc(&run.game_name)
+        );
+    }
     h += "</main></body></html>";
     h
 }
