@@ -155,6 +155,16 @@ pub const BUILT_IN: &[BuiltIn] = &[
     },
 ];
 
+/// How much slower Call of Duty turns while aiming down sights at multiplier 1,
+/// with its default settings: ADS Sensitivity Type "Relative" and Monitor
+/// Distance Coefficient 1.33. The coefficient picks a point on the screen, in
+/// half screen heights from the middle, that takes the same hand movement to
+/// reach zoomed in or not. `fov` is horizontal, for a 16:9 screen.
+pub fn cod_ads_factor(fov: f64, zoom: f64) -> f64 {
+    let t = 1.33 * (fov.clamp(40.0, 150.0).to_radians() / 2.0).tan() * 9.0 / 16.0;
+    (t / zoom).atan() / t.atan()
+}
+
 pub fn builtin(id: &str) -> Option<&'static BuiltIn> {
     BUILT_IN.iter().find(|g| g.id == id)
 }
@@ -273,6 +283,14 @@ pub fn yaw_from_cm(cm: f64, dpi: f64, sens: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoomed_in_call_of_duty_turns_slower() {
+        assert!((cod_ads_factor(111.0, 1.0) - 1.0).abs() < 1e-12);
+        // 80 degrees and a 1.35x zoom: 1.33 half screen heights are 32.1 degrees, 24.9 zoomed in
+        assert!((cod_ads_factor(80.0, 1.35) - 0.776).abs() < 0.01, "{}", cod_ads_factor(80.0, 1.35));
+        assert!(cod_ads_factor(111.0, 4.0) < cod_ads_factor(111.0, 1.35));
+    }
     #[test]
     fn matching() {
         assert!(title_matches("Call of Duty® HQ", "Call of Duty"));

@@ -257,7 +257,7 @@ impl Studio {
                 if self.calibrations.len() > prev_len {
                     self.selected_cal = self.calibrations.last().map(|r| r.id.clone());
                     self.tab = Tab::Calibrate;
-                    self.toast("Sensitivity calibration complete.");
+                    self.toast("Calibration complete.");
                 }
             }
             if self.tab == Tab::Log {
@@ -445,6 +445,7 @@ fn make_demo_home() -> PathBuf {
                 calibrate::demo_run("2026-12-21_19-10", "2026-12-21 19:10", "cod", "Call of Duty", 1600.0, 0.0066, 5.0, 3.35, true),
                 calibrate::demo_run("2026-12-22_19-30", "2026-12-22 19:30", "cod", "Call of Duty", 1600.0, 0.0066, 3.4, 3.1, false),
                 calibrate::demo_run("2026-12-23_19-05", "2026-12-23 19:05", "cod", "Call of Duty", 1600.0, 0.0066, 3.1, 3.2, false),
+                calibrate::demo_ads_run("2026-12-23_19-20", "2026-12-23 19:20", 1600.0, 3.2, 0.55, 0.68),
                 calibrate::demo_run("2026-12-23_20-45", "2026-12-23 20:45", "valorant", "Valorant", 1600.0, 0.07, 0.30, 0.22, false),
             ],
         );

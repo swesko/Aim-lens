@@ -16,7 +16,7 @@
 #![allow(non_snake_case)]
 
 use crate::analysis::{self, Settings};
-use crate::calibrate::{self, CalibrationRun, CalibrationSession, RoundAdvance, StageWinner, STAGES, TARGETS_PER_ROUND as CAL_TARGETS_PER_ROUND, TARGET_RADIUS_DEG as CAL_TARGET_RADIUS_DEG};
+use crate::calibrate::{self, CalibrationRun, CalibrationSession, RoundAdvance, StageWinner, STAGES, TARGETS_PER_ROUND as CAL_TARGETS_PER_ROUND};
 use crate::rec::{self, Ev};
 use crate::report;
 use crate::games;
@@ -58,6 +58,7 @@ pub const CMD_AIMTEST: usize = store::cmd::AIMTEST;
 pub const CMD_OPEN_STUDIO: usize = store::cmd::OPEN_STUDIO;
 pub const CMD_CHECK: usize = store::cmd::CHECK;
 pub const CMD_CALIBRATE: usize = store::cmd::CALIBRATE;
+pub const CMD_CALIBRATE_ADS: usize = store::cmd::CALIBRATE_ADS;
 pub const CMD_QUIT: usize = store::cmd::QUIT;
 pub const CMD_START_REC: usize = store::cmd::START_REC;
 pub const CMD_STOP_REC: usize = store::cmd::STOP_REC;
@@ -719,6 +720,9 @@ fn menu(hwnd: HWND) {
         add(CMD_CHECK, "Check mouse", a.session.is_none() && !busy);
         add(CMD_AIMTEST, "Aim test", a.session.is_none() && !busy);
         add(CMD_CALIBRATE, "Calibrate sensitivity", a.session.is_none() && !busy);
+        if a.cfg.main_game().id == "cod" {
+            add(CMD_CALIBRATE_ADS, "Calibrate aiming down sights", a.session.is_none() && !busy);
+        }
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         add(CMD_QUIT, "Quit Aim Lens", true);
         SetMenuDefaultItem(m, CMD_OPEN_STUDIO as u32, 0);
@@ -781,7 +785,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             CMD_START_REC => start_session(false),
             CMD_STOP_REC => stop_by_hand(),
             CMD_AIMTEST => start_test(),
-            CMD_CALIBRATE => start_calibrate(),
+            CMD_CALIBRATE => start_calibrate(false),
+            CMD_CALIBRATE_ADS => start_calibrate(true),
             CMD_CHECK => start_check(),
             CMD_OPEN_STUDIO => open_studio(),
             CMD_QUIT => quit(),
@@ -1548,6 +1553,9 @@ struct CalibrationWindow {
     miss_flash: i64,
     /// when another window took the focus, so that time isn't counted
     away_qpc: Option<i64>,
+    /// Aiming down sights: since when the right button is up. The view stands
+    /// still and the clock waits until it is held again.
+    unaimed_qpc: Option<i64>,
 }
 
 fn register_calibrate_class(hinst: HINSTANCE) {
@@ -1569,7 +1577,7 @@ fn register_calibrate_class(hinst: HINSTANCE) {
     unsafe { RegisterClassExW(&wc) };
 }
 
-fn start_calibrate() {
+fn start_calibrate(ads: bool) {
     let a = app();
     if a.session.is_some() || a.test.is_some() || a.calibrate.is_some() || a.check.is_some() {
         return;
@@ -1578,19 +1586,32 @@ fn start_calibrate() {
     a.cfg = cfg.clone();
     let game = cfg.main_game().clone();
     let set = game.settings(cfg.dpi);
-    let (smin, smax) = game.sens_range();
-    log(&format!("sensitivity calibration started ({}, starting sens {})", game.name, fmt(game.sens)));
+    // only Call of Duty's zoom is known well enough
+    if ads && game.id != "cod" {
+        log("the aim-down-sights calibration is for Call of Duty: make it the main game in Settings");
+        return;
+    }
+    if ads {
+        log(&format!("aim-down-sights calibration started ({}, sens {}, starting multiplier {})", game.name, fmt(game.sens), fmt(game.ads)));
+    } else {
+        log(&format!("sensitivity calibration started ({}, starting sens {})", game.name, fmt(game.sens)));
+    }
     let (ox, oy, w, h) = screen_in_use();
     let now = qpc();
     let seed = (now as u64) ^ 0xA1E1_CAFE_1234_5678;
-    let session = CalibrationSession::new(game.id.clone(), game.name.clone(), set, smin, smax, seed);
+    let session = if ads {
+        CalibrationSession::new_ads(game.id.clone(), game.name.clone(), set, seed)
+    } else {
+        let (smin, smax) = game.sens_range();
+        CalibrationSession::new(game.id.clone(), game.name.clone(), set, smin, smax, seed)
+    };
     let cal = Box::new(CalibrationWindow {
         hwnd: null_mut(),
         ox,
         oy,
         w,
         h,
-        ppd: w as f64 / game.fov.clamp(40.0, 150.0),
+        ppd: w as f64 / game.fov.clamp(40.0, 150.0) * session.zoom(),
         session,
         state: CalState::Intro,
         yaw: 0.0,
@@ -1613,6 +1634,7 @@ fn start_calibrate() {
         hit_flash: 0,
         miss_flash: 0,
         away_qpc: None,
+        unaimed_qpc: ads.then_some(now),
     });
     a.calibrate = Some(cal);
     let cls = wide("AimLensCalibrate");
@@ -1631,11 +1653,12 @@ fn start_calibrate() {
 }
 
 fn spawn_cal_target(c: &mut CalibrationWindow) {
-    let half_h = c.session.base_set.fov / 2.0;
+    let half_h = c.session.base_set.fov / 2.0 / c.session.zoom();
+    let (near, far) = c.session.target_distance_deg();
     let half_v = half_h * c.h as f64 / c.w as f64;
     for attempt in 0..60 {
         let shrink = 1.0 - attempt as f64 / 80.0;
-        let d = c.rng.range(8.0, 35.0) * shrink;
+        let d = c.rng.range(near, far) * shrink;
         let a = c.rng.range(0.0, std::f64::consts::TAU);
         let (dy, dp) = (d * a.cos(), d * a.sin());
         let np = c.pitch + dp;
@@ -1660,6 +1683,9 @@ fn start_cal_round(c: &mut CalibrationWindow) {
     c.round_start_qpc = qpc();
     c.state = CalState::Playing;
     spawn_cal_target(c);
+    if let Some(at) = c.unaimed_qpc.as_mut() {
+        *at = c.spawn_qpc;
+    }
 }
 
 fn cal_raw(lparam: LPARAM) {
@@ -1671,8 +1697,19 @@ fn cal_raw(lparam: LPARAM) {
     }
     let now = qpc();
     unsafe { SetCursorPos(c.ox + c.w / 2, c.oy + c.h / 2) };
-    if c.state == CalState::Playing {
-        let sens = c.session.current_round_sens();
+    if c.session.ads.is_some() {
+        if r.buttons & RI_RIGHT_DOWN != 0 {
+            if let Some(at) = c.unaimed_qpc.take() {
+                c.spawn_qpc += now - at;
+                c.round_start_qpc += now - at;
+            }
+        }
+        if r.buttons & RI_RIGHT_UP != 0 && c.unaimed_qpc.is_none() {
+            c.unaimed_qpc = Some(now);
+        }
+    }
+    if c.state == CalState::Playing && c.unaimed_qpc.is_none() {
+        let sens = c.session.turn_sens(c.session.current_round_sens());
         let dpc = (sens * c.session.base_set.yaw).max(1e-6);
         c.yaw += r.dx as f64 * dpc;
         c.pitch = (c.pitch - r.dy as f64 * dpc).clamp(-85.0, 85.0);
@@ -1689,7 +1726,7 @@ fn cal_raw(lparam: LPARAM) {
         }
         if r.buttons & RI_LEFT_DOWN != 0 {
             let d = ((c.yaw - c.target.0).powi(2) + (c.pitch - c.target.1).powi(2)).sqrt();
-            if d <= CAL_TARGET_RADIUS_DEG {
+            if d <= c.session.target_radius_deg() {
                 c.hits += 1;
                 c.times.push((now - c.spawn_qpc) as f64 * 1000.0 / freq as f64);
                 c.n_target += 1;
@@ -1702,7 +1739,7 @@ fn cal_raw(lparam: LPARAM) {
                     match adv {
                         RoundAdvance::NextRoundInStage => {
                             c.between_title = format!("Stage {} of {}  ·  Round A done", stage_done, STAGES);
-                            c.between_body = "Take a breath. Round B uses the other sensitivity in this pair (order is blind).\n\nPress Space to start Round B.".into();
+                            c.between_body = "Take a breath. Round B uses the other setting in this pair (order is blind).\n\nPress Space to start Round B.".into();
                             c.state = CalState::Between;
                         }
                         RoundAdvance::NextStage { next_spread_pct, .. } => {
@@ -1761,16 +1798,17 @@ fn close_calibrate(show: bool) {
         let out = dir.join(format!("calibrate-{}.html", run.id));
         let _ = std::fs::write(&out, html);
         log(&format!(
-            "sensitivity calibration finished ({}): recommended {} ({:.1} cm/360°)",
+            "{} calibration finished ({}): recommended {} ({:.1} cm/360°)",
+            run.what(),
             run.game_name,
-            calibrate::format_sens(run.recommended_sens),
+            run.fmt(run.recommended_sens),
             run.recommended_cm360
         ));
         if show {
             open_studio();
         }
     } else {
-        log("sensitivity calibration stopped before the end");
+        log("calibration stopped before the end");
     }
     write_status(true);
 }
@@ -1820,7 +1858,7 @@ fn paint_calibrate(c: &mut CalibrationWindow) {
         if c.state == CalState::Playing {
             let tx = cx + (c.target.0 - c.yaw) * c.ppd;
             let ty = cy - (c.target.1 - c.pitch) * c.ppd;
-            let rad = CAL_TARGET_RADIUS_DEG * c.ppd;
+            let rad = c.session.target_radius_deg() * c.ppd;
             let fill = CreateSolidBrush(0x003072F4);
             let ring = CreatePen(PS_SOLID, 2, 0x00FFFFFF);
             let ob = SelectObject(mdc, fill);
@@ -1850,6 +1888,12 @@ fn paint_calibrate(c: &mut CalibrationWindow) {
                 &mut rc,
                 DT_LEFT,
             );
+            if c.unaimed_qpc.is_some() {
+                SelectObject(mdc, c.font_big);
+                SetTextColor(mdc, 0x00FFFFFF);
+                let mut rc = RECT { left: c.w / 6, top: c.h / 6, right: c.w * 5 / 6, bottom: c.h / 6 + 80 };
+                draw_text(mdc, "Hold the right mouse button to aim", &mut rc, DT_CENTER | DT_WORDBREAK);
+            }
         }
 
         // crosshair: green, white flash on hit, red flash on miss
@@ -1881,6 +1925,17 @@ fn paint_calibrate(c: &mut CalibrationWindow) {
             draw_text(mdc, body, &mut rc, DT_CENTER | DT_WORDBREAK);
         };
         match c.state {
+            CalState::Intro if c.session.ads.is_some() => panel(
+                "Aim-down-sights calibration",
+                &format!(
+                    "{}  ·  sensitivity {}  ·  starting at multiplier {}\n\nKeep the right mouse button held, as you do in the game, and click the targets.\nThe clock stops while the button is up. In the game you may toggle it; here, hold it.\n\n{} blind stages, 2 short rounds of {} targets per stage (~2 minutes total).\nYour normal sensitivity stays the same. Only the multiplier changes between rounds.\n\nRun this outside the game. Press Space to begin, Esc to stop.",
+                    c.session.game_name,
+                    calibrate::format_sens(c.session.base_hip_sens()),
+                    c.session.fmt(c.session.start_sens),
+                    STAGES,
+                    CAL_TARGETS_PER_ROUND
+                ),
+            ),
             CalState::Intro => {
                 let cm = games::cm_per_360(c.session.base_set.dpi, c.session.start_sens, c.session.base_set.yaw);
                 panel(
@@ -1911,19 +1966,19 @@ fn paint_calibrate(c: &mut CalibrationWindow) {
                             s.stage,
                             s.spread_pct,
                             mark_lo,
-                            calibrate::format_sens(s.low.sens),
+                            run.fmt(s.low.sens),
                             s.low.accuracy_pct,
                             s.low.avg_ms,
                             mark_hi,
-                            calibrate::format_sens(s.high.sens),
+                            run.fmt(s.high.sens),
                             s.high.accuracy_pct,
                             s.high.avg_ms,
-                            calibrate::format_sens(s.next_center_sens)
+                            run.fmt(s.next_center_sens)
                         );
                     }
-                    body += "\nPress Esc to close and open Aim Lens to see the convergence chart or use this sensitivity. Set it in the game too.";
+                    body += "\nPress Esc to close and open Aim Lens to see the convergence chart or use this value. Set it in the game too.";
                     panel(
-                        &format!("Recommended: {}  ({:.1} cm/360°)", calibrate::format_sens(run.recommended_sens), run.recommended_cm360),
+                        &format!("Recommended: {}  ({:.1} cm/360°)", run.fmt(run.recommended_sens), run.recommended_cm360),
                         &body,
                     );
                 }
@@ -1984,6 +2039,9 @@ unsafe extern "system" fn calibrate_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                         let away = qpc() - at;
                         c.spawn_qpc += away;
                         c.round_start_qpc += away;
+                        if let Some(u) = c.unaimed_qpc.as_mut() {
+                            *u += away;
+                        }
                     }
                     SetCapture(hwnd);
                     let rc = RECT { left: c.ox, top: c.oy, right: c.ox + c.w, bottom: c.oy + c.h };
@@ -1994,6 +2052,10 @@ unsafe extern "system" fn calibrate_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 ClipCursor(null());
                 if let Some(c) = app().calibrate.as_mut() {
                     c.away_qpc = Some(qpc());
+                    // the button's release would go unseen
+                    if c.session.ads.is_some() {
+                        c.unaimed_qpc.get_or_insert(qpc());
+                    }
                 }
             }
         }

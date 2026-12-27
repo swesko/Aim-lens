@@ -16,6 +16,7 @@ pub mod cmd {
     pub const OPEN_STUDIO: usize = 103;
     pub const CHECK: usize = 107;
     pub const CALIBRATE: usize = 108;
+    pub const CALIBRATE_ADS: usize = 109;
     pub const START_REC: usize = 110;
     pub const STOP_REC: usize = 111;
     pub const QUIT: usize = 202;
@@ -618,9 +619,9 @@ pub fn export_csv(base: &Path) -> std::io::Result<PathBuf> {
         s.push('\n');
     }
     std::fs::write(dir.join("aim-lens-sessions.csv"), s)?;
-    let mut c = String::from("\u{feff}date,game,dpi,start_sens,recommended_sens,recommended_cm_per_360,confidence,applied\n");
+    let mut c = String::from("\u{feff}date,game,dpi,start_sens,recommended_sens,recommended_cm_per_360,confidence,applied,value_is\n");
     for r in crate::calibrate::load_history(base) {
-        c.push_str(&format!("{},{},{:.0},{:.3},{:.3},{:.2},{},{}\n", q(&r.date), q(&r.game_name), r.dpi, r.start_sens, r.recommended_sens, r.recommended_cm360, r.confidence.label(), if r.applied { "yes" } else { "no" }));
+        c.push_str(&format!("{},{},{:.0},{:.3},{:.3},{:.2},{},{},{}\n", q(&r.date), q(&r.game_name), r.dpi, r.start_sens, r.recommended_sens, r.recommended_cm360, r.confidence.label(), if r.applied { "yes" } else { "no" }, r.what()));
     }
     std::fs::write(dir.join("aim-lens-calibrations.csv"), c)?;
     Ok(dir)

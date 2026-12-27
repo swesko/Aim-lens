@@ -63,8 +63,24 @@ impl Confidence {
     }
 }
 
+/// Aiming down sights in the calibration: how much closer the view is. About
+/// what iron sights and red dots do in Call of Duty.
+pub const ADS_ZOOM: f64 = 1.35;
+/// Smaller and closer targets than from the hip, in degrees.
+pub const ADS_TARGET_RADIUS_DEG: f64 = 0.7;
+
+/// Calibrating the aim-down-sights multiplier instead of the sensitivity. The
+/// tested value is then the multiplier, and the sensitivity stays as it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdsView {
+    pub hip_sens: f64,
+    /// How much slower the game turns while zoomed in, at multiplier 1.
+    pub factor: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoundMetrics {
+    /// The tested value: a sensitivity, or the multiplier when aiming down sights.
     pub sens: f64,
     pub cm360: f64,
     pub hits: u32,
@@ -108,6 +124,15 @@ pub struct CalibrationRun {
     pub verdict: String,
     #[serde(default)]
     pub applied: bool,
+    /// The values are aim-down-sights multipliers, and the cm are for a full
+    /// turn while aiming down sights.
+    #[serde(default)]
+    pub ads: bool,
+    /// For those: the sensitivity it was done at, and the game's zoom slowdown.
+    #[serde(default)]
+    pub hip_sens: f64,
+    #[serde(default)]
+    pub ads_factor: f64,
     pub stages: Vec<CalibrationStage>,
 }
 
@@ -183,6 +208,11 @@ pub fn format_sens(sens: f64) -> String {
     }
 }
 
+/// Games show the aim-down-sights multiplier with two decimals.
+pub fn round_ads(mult: f64) -> f64 {
+    (mult * 100.0).round() / 100.0
+}
+
 /// Result of recording a finished round in `CalibrationSession`.
 #[derive(Clone, Debug)]
 pub enum RoundAdvance {
@@ -202,6 +232,7 @@ pub struct CalibrationSession {
     pub game_id: String,
     pub game_name: String,
     pub base_set: Settings,
+    pub ads: Option<AdsView>,
     pub sens_min: f64,
     pub sens_max: f64,
     pub start_sens: f64,
@@ -225,6 +256,7 @@ impl CalibrationSession {
             game_id,
             game_name,
             base_set,
+            ads: None,
             sens_min: min,
             sens_max: max,
             start_sens: start,
@@ -236,6 +268,46 @@ impl CalibrationSession {
             stages: Vec::with_capacity(STAGES),
             rng,
         }
+    }
+
+    /// Calibrates the aim-down-sights multiplier, starting from `base_set.ads`.
+    pub fn new_ads(game_id: String, game_name: String, base_set: Settings, seed: u64) -> Self {
+        let start = Settings { sens: base_set.ads, ..base_set };
+        let mut s = CalibrationSession::new(game_id, game_name, start, 0.1, 3.0, seed);
+        s.ads = Some(AdsView { hip_sens: base_set.sens, factor: games::cod_ads_factor(base_set.fov, ADS_ZOOM) });
+        s
+    }
+
+    /// The sensitivity that turns the view as a tested value does.
+    pub fn turn_sens(&self, value: f64) -> f64 {
+        self.ads.map_or(value, |a| value * a.hip_sens * a.factor)
+    }
+
+    /// Centimetres of mouse movement for a full turn at a tested value.
+    pub fn cm360(&self, value: f64) -> f64 {
+        games::cm_per_360(self.base_set.dpi, self.turn_sens(value), self.base_set.yaw)
+    }
+
+    pub fn fmt(&self, value: f64) -> String {
+        if self.ads.is_some() { format!("{value:.2}") } else { format_sens(value) }
+    }
+
+    /// The sensitivity from the hip, which stays as it is.
+    pub fn base_hip_sens(&self) -> f64 {
+        self.ads.map_or(self.start_sens, |a| a.hip_sens)
+    }
+
+    pub fn target_radius_deg(&self) -> f64 {
+        if self.ads.is_some() { ADS_TARGET_RADIUS_DEG } else { TARGET_RADIUS_DEG }
+    }
+
+    /// Nearest and farthest a target appears, in degrees.
+    pub fn target_distance_deg(&self) -> (f64, f64) {
+        if self.ads.is_some() { (5.0, 18.0) } else { (8.0, 35.0) }
+    }
+
+    pub fn zoom(&self) -> f64 {
+        if self.ads.is_some() { ADS_ZOOM } else { 1.0 }
     }
 
     pub fn stage_number(&self) -> usize {
@@ -268,7 +340,8 @@ impl CalibrationSession {
     /// Records the finished round and advances the state machine.
     pub fn record_round(&mut self, hits: u32, misses: u32, times_ms: &[f64], evs: &[Ev], date: &str, id: &str) -> RoundAdvance {
         let sens = self.current_round_sens();
-        let metrics = evaluate_round(sens, &self.base_set, hits, misses, times_ms, evs);
+        let mut metrics = evaluate_round(self.turn_sens(sens), &self.base_set, hits, misses, times_ms, evs);
+        metrics.sens = sens;
         self.record_metrics(metrics, date, id)
     }
 
@@ -309,10 +382,11 @@ impl CalibrationSession {
     }
 
     fn finalize(&self, date: &str, id: &str) -> CalibrationRun {
-        let rec = round_sens(self.center_sens.clamp(self.sens_min, self.sens_max));
-        let start_cm360 = games::cm_per_360(self.base_set.dpi, self.start_sens, self.base_set.yaw);
-        let rec_cm360 = games::cm_per_360(self.base_set.dpi, rec, self.base_set.yaw);
-        let (confidence, verdict) = build_verdict(&self.stages, self.start_sens, rec, rec_cm360);
+        let rec = self.center_sens.clamp(self.sens_min, self.sens_max);
+        let rec = if self.ads.is_some() { round_ads(rec) } else { round_sens(rec) };
+        let start_cm360 = self.cm360(self.start_sens);
+        let rec_cm360 = self.cm360(rec);
+        let (confidence, verdict) = build_verdict(&self.stages, self.start_sens, rec, rec_cm360, self.ads.is_some());
         CalibrationRun {
             id: id.to_string(),
             date: date.to_string(),
@@ -328,6 +402,9 @@ impl CalibrationSession {
             confidence,
             verdict,
             applied: false,
+            ads: self.ads.is_some(),
+            hip_sens: self.ads.map_or(0.0, |a| a.hip_sens),
+            ads_factor: self.ads.map_or(0.0, |a| a.factor),
             stages: self.stages.clone(),
         }
     }
@@ -354,7 +431,9 @@ pub fn resolve_stage(center: f64, low: &RoundMetrics, high: &RoundMetrics, sens_
     }
 }
 
-fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, rec_cm360: f64) -> (Confidence, String) {
+fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, rec_cm360: f64, ads: bool) -> (Confidence, String) {
+    let what = if ads { "aim-down-sights multiplier" } else { "sensitivity" };
+    let show = |v: f64| if ads { format!("{v:.2}") } else { format_sens(v) };
     let mut acc_sum = 0.0;
     let mut n = 0.0;
     for s in stages {
@@ -402,26 +481,26 @@ fn build_verdict(stages: &[CalibrationStage], start_sens: f64, rec_sens: f64, re
     };
     let mut verdict = if pct.abs() < 3.0 {
         format!(
-            "Your current sensitivity ({}) is already right near your sweet spot ({}, {:.1} cm/360°). No big change needed.",
-            format_sens(start_sens),
-            format_sens(rec_sens),
+            "Your current {what} ({}) is already right near your sweet spot ({}, {:.1} cm/360°). No big change needed.",
+            show(start_sens),
+            show(rec_sens),
             rec_cm360
         )
     } else if rec_sens < start_sens {
         format!(
-            "Recommended sensitivity: {} ({:.1} cm/360°), {:.0}% lower than your current {}. The lower settings scored better overall.",
-            format_sens(rec_sens),
+            "Recommended {what}: {} ({:.1} cm/360°), {:.0}% lower than your current {}. The lower settings scored better overall.",
+            show(rec_sens),
             rec_cm360,
             pct.abs(),
-            format_sens(start_sens)
+            show(start_sens)
         )
     } else {
         format!(
-            "Recommended sensitivity: {} ({:.1} cm/360°), {:.0}% higher than your current {}. The higher settings scored better overall.",
-            format_sens(rec_sens),
+            "Recommended {what}: {} ({:.1} cm/360°), {:.0}% higher than your current {}. The higher settings scored better overall.",
+            show(rec_sens),
             rec_cm360,
             pct.abs(),
-            format_sens(start_sens)
+            show(start_sens)
         )
     };
 
@@ -446,7 +525,7 @@ pub fn cap_confidence(runs: &mut [CalibrationRun]) {
         let r = &runs[i];
         let days: std::collections::BTreeSet<String> = runs[..i]
             .iter()
-            .filter(|e| e.game_id == r.game_id && day(e) != day(r) && (e.recommended_cm360 / r.recommended_cm360 - 1.0).abs() <= 0.10)
+            .filter(|e| e.game_id == r.game_id && e.ads == r.ads && day(e) != day(r) && (e.recommended_cm360 / r.recommended_cm360 - 1.0).abs() <= 0.10)
             .map(day)
             .collect();
         if days.len() < 2 && runs[i].confidence == Confidence::High {
@@ -512,9 +591,9 @@ impl Consensus {
 
 /// Averages a game's runs, one value per day, over the last 5 days with a run.
 /// Runs with low accuracy are left out. None with fewer than 2 days.
-pub fn consensus(runs: &[CalibrationRun], game_id: &str) -> Option<Consensus> {
+pub fn consensus(runs: &[CalibrationRun], game_id: &str, ads: bool) -> Option<Consensus> {
     let mut days: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
-    for r in runs.iter().filter(|r| r.game_id == game_id && r.confidence != Confidence::Low && r.recommended_cm360 > 0.0) {
+    for r in runs.iter().filter(|r| r.game_id == game_id && r.ads == ads && r.confidence != Confidence::Low && r.recommended_cm360 > 0.0) {
         days.entry(r.date.chars().take(10).collect()).or_default().push(r.recommended_cm360.ln());
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
@@ -531,9 +610,25 @@ pub fn consensus(runs: &[CalibrationRun], game_id: &str) -> Option<Consensus> {
 }
 
 impl CalibrationRun {
+    /// A tested or recommended value, as the game shows it.
+    pub fn fmt(&self, v: f64) -> String {
+        if self.ads { format!("{v:.2}") } else { format_sens(v) }
+    }
+
+    /// What the values are.
+    pub fn what(&self) -> &'static str {
+        if self.ads { "ADS multiplier" } else { "sensitivity" }
+    }
+
     /// The recommended sensitivity at this DPI: the same cm for a full turn,
     /// also when the DPI changed since the calibration.
-    pub fn sens_at(&self, dpi: f64) -> f64 {
+    /// For the aim-down-sights multiplier the sensitivity matters the same way.
+    pub fn sens_at(&self, dpi: f64, hip_sens: f64) -> f64 {
+        if self.ads {
+            let then = self.dpi * self.hip_sens;
+            let now = dpi * hip_sens;
+            return if then > 0.0 && now > 0.0 { round_ads(self.recommended_sens * then / now) } else { self.recommended_sens };
+        }
         if dpi > 0.0 && self.dpi > 0.0 && (dpi - self.dpi).abs() > 0.5 {
             (self.recommended_sens * self.dpi / dpi * 1000.0).round() / 1000.0
         } else {
@@ -570,7 +665,18 @@ pub fn delete_run(base: &Path, id: &str) {
 pub fn demo_run(id: &str, date: &str, game_id: &str, game_name: &str, dpi: f64, yaw: f64, start_sens: f64, target_sens: f64, applied: bool) -> CalibrationRun {
     let mut set = Settings::new(dpi, start_sens, 100.0);
     set.yaw = yaw;
-    let mut sess = CalibrationSession::new(game_id.into(), game_name.into(), set, 0.05, 50.0, 42);
+    let sess = CalibrationSession::new(game_id.into(), game_name.into(), set, 0.05, 50.0, 42);
+    play_demo(sess, id, date, target_sens, applied)
+}
+
+/// The same for the aim-down-sights multiplier in Call of Duty.
+pub fn demo_ads_run(id: &str, date: &str, dpi: f64, sens: f64, start: f64, target: f64) -> CalibrationRun {
+    let mut set = Settings::new(dpi, sens, 100.0);
+    set.ads = start;
+    play_demo(CalibrationSession::new_ads("cod".into(), "Call of Duty".into(), set, 42), id, date, target, false)
+}
+
+fn play_demo(mut sess: CalibrationSession, id: &str, date: &str, target_sens: f64, applied: bool) -> CalibrationRun {
     loop {
         let s = sess.current_round_sens();
         let dist = ((s / target_sens).ln()).abs();
@@ -584,7 +690,7 @@ pub fn demo_run(id: &str, date: &str, game_id: &str, game_name: &str, dpi: f64, 
         let under_pct = if s < target_sens { (14.0 + dist * 42.0).min(50.0) } else { (10.0 - dist * 6.0).max(4.0) };
         let m = RoundMetrics {
             sens: s,
-            cm360: games::cm_per_360(dpi, s, yaw),
+            cm360: sess.cm360(s),
             hits,
             misses,
             accuracy_pct: hits as f64 * 100.0 / (hits + misses).max(1) as f64,
@@ -681,6 +787,58 @@ mod tests {
     }
 
     #[test]
+    fn aiming_down_sights_finds_the_multiplier() {
+        let mut set = Settings::new(1600.0, 2.83, 111.0);
+        set.ads = 0.55;
+        let mut runs = Vec::new();
+        for (day, best) in [(1, 0.75), (2, 0.42), (3, 0.55)] {
+            let mut s = CalibrationSession::new_ads("cod".into(), "Call of Duty".into(), set, 5 + day);
+            assert!((s.current_pair().0 - 0.55 * 0.65).abs() < 1e-9);
+            loop {
+                let v = s.current_round_sens();
+                let mut m = fake_metrics(v, best, set.dpi, set.yaw);
+                m.cm360 = s.cm360(v);
+                if let RoundAdvance::Finished(r) = s.record_metrics(m, &format!("2026-12-0{day} 12:00"), "x") {
+                    assert!((r.recommended_sens / best - 1.0).abs() < 0.08, "{} for {best}", r.recommended_sens);
+                    assert!(r.ads && r.verdict.contains("multiplier") && !r.verdict.contains("sensitivity"), "{}", r.verdict);
+                    runs.push(r);
+                    break;
+                }
+            }
+        }
+        // slower than from the hip: by the multiplier and by the zoom
+        let hip = games::cm_per_360(1600.0, 2.83, 0.0066);
+        assert!((runs[0].start_cm360 - hip / 0.55 / runs[0].ads_factor).abs() < 1e-6);
+        // a higher sensitivity in the game needs a lower multiplier for the same aim
+        let r = &runs[0];
+        assert_eq!(r.sens_at(1600.0, 2.83), r.recommended_sens);
+        assert_eq!(r.sens_at(1600.0, 5.66), round_ads(r.recommended_sens / 2.0));
+        // the two kinds never mix
+        assert_eq!(consensus(&runs, "cod", true).unwrap().days, 3);
+        assert_eq!(consensus(&runs, "cod", false), None);
+        // runs saved before 2.6 are for the sensitivity
+        let mut old = serde_json::to_value(demo_run("a", "2026-12-01 12:00", "cod", "Call of Duty", 1600.0, 0.0066, 5.0, 3.5, false)).unwrap();
+        for k in ["ads", "hip_sens", "ads_factor"] {
+            old.as_object_mut().unwrap().remove(k);
+        }
+        assert!(!serde_json::from_value::<CalibrationRun>(old).unwrap().ads);
+    }
+
+    #[test]
+    fn aiming_down_sights_judges_real_mouse_movement() {
+        // the same hand movement is a smaller turn, so flicks are judged in the slower scale
+        let mut set = Settings::new(1600.0, 2.83, 111.0);
+        set.ads = 0.55;
+        let mut s = CalibrationSession::new_ads("cod".into(), "Call of Duty".into(), set, 3);
+        let v = s.current_round_sens();
+        let turn = Settings { sens: s.turn_sens(v), ..set };
+        let evs = crate::synth::session(&crate::synth::Profile::good(), &turn, 40.0, 9);
+        s.record_round(16, 1, &[500.0; 16], &evs, "2026-12-01 12:00", "x");
+        let m = s.first_round.clone().unwrap();
+        assert!(m.sens == v && (m.cm360 - s.cm360(v)).abs() < 1e-9 && m.flicks_judged >= 8, "{m:?}");
+    }
+
+    #[test]
     fn stays_centered_when_already_optimal() {
         let set = Settings::new(1600.0, 3.1, 100.0);
         let mut sess = CalibrationSession::new("cod".into(), "Call of Duty".into(), set, 0.5, 20.0, 99);
@@ -738,13 +896,13 @@ mod tests {
             r.recommended_cm360 = cm;
             r
         };
-        assert_eq!(consensus(&[run("2026-12-20 10:00", 30.0), run("2026-12-20 11:00", 32.0)], "cod"), None);
+        assert_eq!(consensus(&[run("2026-12-20 10:00", 30.0), run("2026-12-20 11:00", 32.0)], "cod", false), None);
         let mut runs = vec![run("2026-12-20 10:00", 30.0), run("2026-12-21 10:00", 27.0), run("2026-12-22 10:00", 28.5)];
-        let c = consensus(&runs, "cod").unwrap();
+        let c = consensus(&runs, "cod", false).unwrap();
         assert!(c.days == 3 && c.solid() && (c.cm360 - 28.47).abs() < 0.05, "{c:?}");
-        assert_eq!(consensus(&runs, "cs2"), None);
+        assert_eq!(consensus(&runs, "cs2", false), None);
         runs.push(run("2026-12-23 10:00", 45.0));
-        assert!(!consensus(&runs, "cod").unwrap().solid());
+        assert!(!consensus(&runs, "cod", false).unwrap().solid());
         // two runs with one id are saved under two
         let dir = std::env::temp_dir().join(format!("aimlens-ids-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -783,8 +941,8 @@ mod tests {
         cap_confidence(&mut apart);
         assert!(apart.iter().all(|r| r.confidence == Confidence::Medium));
         // the same turn distance at another DPI
-        assert!((same[0].sens_at(800.0) - 2.0 * same[0].recommended_sens).abs() < 1e-9);
-        assert_eq!(same[0].sens_at(1600.0), same[0].recommended_sens);
+        assert!((same[0].sens_at(800.0, 5.0) - 2.0 * same[0].recommended_sens).abs() < 1e-9);
+        assert_eq!(same[0].sens_at(1600.0, 5.0), same[0].recommended_sens);
     }
 
     #[test]
